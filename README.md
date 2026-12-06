@@ -1,4 +1,4 @@
-# portguard v1.6 — VPS 端口守护
+# portguard v1.7 — VPS 端口守护
 
 自动扫描服务器上哪些端口在开放, 封住不用的 / 不被程序占用的端口, 也能一键开放所有端口 (装机模式, 60 分钟自动封回)。
 
@@ -15,6 +15,7 @@
 | 7 | 一键升级 (从仓库拉最新版, 下载后验语法, 旧版有备份) |
 | 8 | 恢复防火墙 (回滚到之前改规则前的快照) |
 | 9 | 一键卸载 (恢复安装前防火墙, 删定时任务 / 脚本 / 配置 / 日志) |
+| 10 | 查看日志 (最近 50 行 / 全部 / 清空) |
 | 0 | 退出 |
 
 快捷命令: `portguard`, 或 `sm`。
@@ -45,6 +46,8 @@ curl -fsSL https://raw.githubusercontent.com/caoj8898-tech/port-guard/main/insta
 - IPv6 也一起封: 规则同时下到 ip6tables (没有 ip6tables 的机器跳过); 备份、快照、恢复都是 v4+v6 双份
 - 常用: 80、443、8080
 - sing-box: 从 `/etc/sing-box/config.json` 读真实 inbounds 端口, 加 Hysteria2 跳端口段
+- 节点软件正在监听的端口 (实测): sing-box / xray / s-ui / nginx 实际占着的端口, 直接从 `ss` 结果读, 配置文件漏了、端口改了也不怕; 这些端口永不进封闭选项, 释放步骤里也不能杀
+- 白名单每个端口都带备注 (菜单 3 确认页和菜单 5 状态里显示, 如 `35957 (s-ui)`、`25800 (Vps Panel)`、sing-box 端口显示协议名), 没在监听的标 `当前未监听`
 - vps-panel 25800、Oracle 面板 5887、r-bot 9527 (只在装了对应服务时加)
 - s-ui 2095 / 2096 / 35957、fanout xray 端口段 (只在 s-ui 在跑时加)
 - 你在封闭时勾选保留的端口, 和菜单 4 手动放行的端口 (都存在 `/etc/portguard/user-keep.conf`)
@@ -56,7 +59,8 @@ sub-merge 走 Unix socket + 8080, 不单独占端口。
 
 - 改规则前先备份防火墙, 第一份备份永久保留在 `/etc/portguard/backup/iptables.rules.orig` (IPv6 是 `ip6tables.rules.orig`), 卸载时用它恢复; 每次改规则前还存一份带时间的快照 (最近 10 次, v4 和 v6 各一份), 菜单 8 可以挑一份恢复。
 - 封闭前硬检查: 白名单为空、或找不到任何 SSH 端口, 坚决不封; 封完验证每个 SSH 端口确实放行且 INPUT 是 DROP (v4 和 v6 都验), 否则自动恢复封闭前的快照。
-- 释放端口时 SSH 端口和 sshd 进程永远不能杀。
+- 封完全量验证: 白名单每个端口的 TCP 放行规则、sing-box 每条 UDP 规则、正在 UDP 监听的白名单端口的 UDP 规则, v4 和 v6 逐条验, 任何一个缺失就恢复快照、拒绝封闭并点名是哪个端口, 绝不静默断节点。
+- 释放端口时 SSH 端口和 sshd 进程永远不能杀, 节点软件 (sing-box / xray / s-ui / nginx) 的进程也不能杀。
 - 范围端口 (Hy2 跳段、fanout 段) 会转成 iptables 认的冒号写法再下规则, 不会静默失效; 白名单里正在 UDP 监听的端口也会放 UDP。
 - 封闭是 INPUT 默认 DROP, 但永远放行本机回环、已建立连接和 SSH 端口。
 - 封闭第 2 步会把正在监听、但不在白名单里的端口逐个列出来让你勾选保留, 不静默封掉; 第 3 步可以同时结束占用端口的程序、把端口空出来 (还占着白名单端口的程序不会让你杀)。
@@ -73,6 +77,7 @@ portguard open-all    # 开放所有端口
 portguard close       # 封闭闲置端口
 portguard allow 8080,9000-9010  # 手动放行指定端口 (以后不再封)
 portguard status      # 看状态
+portguard log         # 看日志
 portguard upgrade     # 一键升级到仓库最新版
 portguard --autoclose # 定时任务: 开放期满自动封回
 portguard --autoguard # 定时任务: 每天自动守护

@@ -1,15 +1,18 @@
 #!/bin/bash
 # portguard - VPS 端口自动扫描 / 封闭闲置端口 / 一键开放所有端口
-# 版本 v1.6
+# 版本 v1.7
 # 适用: Debian / Ubuntu (iptables / nft 后端均可用 iptables 命令)
 # 设计原则:
 #   1. SSH 端口永不封, 先备份防火墙再动规则, 封之前先列出未知监听端口让用户勾选
-#   2. 白名单动态生成: sshd 端口 + sing-box 配置端口 + 已知面板/服务端口 + 用户勾选保留的端口
+#   2. 白名单动态生成: sshd 端口 + sing-box 配置端口 + 节点软件正在监听的端口(实测)
+#      + 已知面板/服务端口 + 用户勾选保留的端口; 节点端口永不进封闭选项, 也永不释放
 #   3. 一键开放所有端口只是 60 分钟装机模式, 到时自动封回, 不过夜;
 #      封回之前先重新扫描一遍所有监听端口, 这 1 小时内新装程序正在用的
 #      端口会自动保留下来 (记在 auto-keep.conf, 日志里列出来), 不会被误封
 #   4. 自动守护每天定时重申白名单, 只记日志, 不静默封掉正在监听的未知端口
 #   5. 一键卸载: 恢复安装前防火墙备份, 删定时任务, 删脚本/配置/日志
+#   6. 封完全量验证: 白名单每个端口的 TCP/UDP 放行规则 (v4+v6) 都必须真的在,
+#      任何一个缺失就恢复快照、拒绝封闭并点名是哪个端口, 绝不静默断节点
 #
 # 用法:
 #   portguard            菜单
@@ -18,11 +21,12 @@
 #   portguard close      一键封闭闲置端口 (交互式勾选未知端口)
 #   portguard allow 8080,9000-9010   手动放行指定端口 (以后不再封)
 #   portguard status     查看防火墙状态
+#   portguard log        查看日志
 #   portguard --autoclose   供定时任务调用: 开放期满自动封回
 #   portguard --autoguard   供每天定时任务调用: 重申白名单并记日志
 #   PORTGUARD_DRY_RUN=1 portguard close   演练模式, 只打印将执行的规则, 不真正改防火墙
 
-VERSION="v1.6"
+VERSION="v1.7"
 PROG="portguard"
 REPO_RAW="https://raw.githubusercontent.com/caoj8898-tech/port-guard/main"
 
@@ -408,6 +412,29 @@ for ib in cfg.get("inbounds", []):
 ' 2>/dev/null
 }
 
+# 节点软件正在监听的端口 (从实际 ss 结果读, 不依赖配置文件):
+# sing-box / xray / s-ui / nginx 占着的端口, 一律自动放行, 永不提示封闭
+# 哪怕配置文件漏了、端口改了, 只要程序在跑、端口在监听, 就不会被误封
+# 返回: 每行一个端口 (TCP+UDP, 去重排序)
+node_live_ports() {
+    ss -tulnpH 2>/dev/null | awk '
+    {
+        local_addr=$5
+        if (local_addr ~ /^127\./ || local_addr ~ /^\[::1\]/) next
+        line=$0
+        name=""
+        if (match(line, /users:\(\("([^"]+)"/)) {
+            name=substr(line, RSTART+9, RLENGTH-10)
+            sub(/".*/, "", name)
+        }
+        if (name != "sing-box" && name != "xray" && name != "sui" && name != "s-ui" && name != "nginx") next
+        n=split(local_addr, a, ":")
+        port=a[n]
+        gsub(/[^0-9]/, "", port)
+        if (port != "") print port
+    }' | sort -n -u
+}
+
 # 端口当前被哪些 pid 占着, 每行一个 pid
 port_pids() {
     local p="$1"
@@ -511,6 +538,11 @@ $sb"
     fo=$(fanout_ports)
     [ -n "$fo" ] && out="$out
 $fo"
+    # 节点软件正在监听的端口 (实测为准, 配置文件漏了也不怕)
+    local nl
+    nl=$(node_live_ports)
+    [ -n "$nl" ] && out="$out
+$nl"
     # sub-merge 走 Unix socket + 8080, 不单独占端口, 不加
     # 用户之前勾选保留的端口
     if [ -f "$USER_KEEP_FILE" ]; then
@@ -528,6 +560,69 @@ $(cat "$AUTO_KEEP_FILE" 2>/dev/null)"
 save_whitelist() {
     ensure_dirs
     build_whitelist > "$WHITELIST_FILE"
+}
+
+# 打印白名单, 每个端口带备注 (是谁的), 没在监听的标出来
+# 用法: show_whitelist_annotated [白名单内容, 默认读 WHITELIST_FILE]
+show_whitelist_annotated() {
+    local wl="$1"
+    [ -n "$wl" ] || wl=$(cat "$WHITELIST_FILE" 2>/dev/null)
+    local ssh_p sb_map nl hop fo live
+    ssh_p=$(sshd_ports)
+    sb_map=$(singbox_port_types)
+    nl=$(node_live_ports)
+    hop=$(grep -E '^WIZ_HY2_HOP=' /etc/sing-box/install.env 2>/dev/null | cut -d= -f2 | tr -d '"' | tr -d ' ')
+    fo=$(fanout_ports)
+    live=$(list_listening | awk '{print $1}' | sort -n -u)
+    local item note mark
+    for item in $wl; do
+        note=""
+        if port_in_list "$item" $ssh_p; then note="SSH 登录";
+        else case "$item" in
+            80) note="网站 HTTP" ;;
+            443) note="网站 HTTPS" ;;
+            8080) note="订阅/节点入口" ;;
+            25800) note="Vps Panel" ;;
+            5887) note="Oracle 面板" ;;
+            9527) note="r-bot" ;;
+            2095|2096|35957) note="s-ui" ;;
+        esac; fi
+        if [ -z "$note" ]; then
+            note=$(echo "$sb_map" | awk -v p="$item" '$1==p {print "sing-box " $2; exit}')
+        fi
+        if [ -z "$note" ] && [ -n "$hop" ] && [ "$item" = "$hop" ]; then note="Hysteria2 端口跳跃"; fi
+        if [ -z "$note" ] && [ -n "$fo" ]; then
+            local f flo fhi
+            for f in $fo; do
+                if [[ "$f" == *-* ]]; then
+                    flo="${f%-*}"; fhi="${f#*-}"
+                    if [[ "$item" == *-* ]]; then
+                        [ "$item" = "$f" ] && { note="s-ui 节点"; break; }
+                    elif [ "$item" -ge "$flo" ] 2>/dev/null && [ "$item" -le "$fhi" ] 2>/dev/null; then
+                        note="s-ui 节点"; break
+                    fi
+                elif [ "$item" = "$f" ]; then
+                    note="s-ui 节点"; break
+                fi
+            done
+        fi
+        if [ -z "$note" ] && port_in_list "$item" $nl; then note="节点软件正在监听"; fi
+        if [ -z "$note" ] && [ -f "$USER_KEEP_FILE" ] && grep -qx "$item" "$USER_KEEP_FILE" 2>/dev/null; then note="手动保留"; fi
+        if [ -z "$note" ] && [ -f "$AUTO_KEEP_FILE" ] && grep -qx "$item" "$AUTO_KEEP_FILE" 2>/dev/null; then note="自动保留"; fi
+        [ -z "$note" ] && note="未知来源"
+        # 范围端口: 只要有一个在监听就不标未监听
+        mark=""
+        if [[ "$item" == *-* ]]; then
+            local lo="${item%-*}" hi="${item#*-}" found=0 lp
+            for lp in $live; do
+                if [ "$lp" -ge "$lo" ] 2>/dev/null && [ "$lp" -le "$hi" ] 2>/dev/null; then found=1; break; fi
+            done
+            [ "$found" = "0" ] && mark=" (当前未监听)"
+        else
+            port_in_list "$item" $live || mark=" (当前未监听)"
+        fi
+        printf '  %s (%s)%s\n' "$item" "$note" "$mark"
+    done
 }
 
 # ---------- 扫描 ----------
@@ -705,6 +800,54 @@ $sp"
                 fi
             fi
         fi
+        # 全量验证 (v1.7): 白名单每个端口都必须真的放行了, 按加规则的原样逐条验:
+        # TCP 每条白名单规则、UDP 每条 sing-box 规则、UDP 每个正在监听的白名单端口,
+        # v4 和 v6 都验. 任何一个缺失就恢复快照、拒绝封闭并点名是哪个端口.
+        if [ "$ok" = "1" ]; then
+            local vit vdport vup vsb vudp_list
+            vsb=$(singbox_ports)
+            vudp_list=$(ss -ulnH 2>/dev/null | awk '{n=split($5,a,":"); p=a[n]; gsub(/[^0-9]/,"",p); if (p!="") print p}' | sort -n -u)
+            # (a) 白名单每条 TCP 规则
+            for vit in $wl; do
+                vdport=$(port_range_iptables "$vit")
+                if ! iptables -C INPUT -p tcp --dport "$vdport" -j ACCEPT 2>/dev/null; then
+                    msg_err "验证失败: 白名单端口 $vit (TCP) 在 IPv4 上没有放行, 正在恢复封闭前的快照."
+                    ok=0; break
+                fi
+                if [ "$HAVE_IP6" = "1" ] && ! ip6tables -C INPUT -p tcp --dport "$vdport" -j ACCEPT 2>/dev/null; then
+                    msg_err "验证失败: 白名单端口 $vit (TCP) 在 IPv6 上没有放行, 正在恢复封闭前的快照."
+                    ok=0; break
+                fi
+            done
+            # (b) sing-box 每条 UDP 规则 (含跳段)
+            if [ "$ok" = "1" ]; then
+                for vit in $vsb; do
+                    vdport=$(port_range_iptables "$vit")
+                    if ! iptables -C INPUT -p udp --dport "$vdport" -j ACCEPT 2>/dev/null; then
+                        msg_err "验证失败: sing-box 端口 $vit (UDP) 在 IPv4 上没有放行, 正在恢复封闭前的快照."
+                        ok=0; break
+                    fi
+                    if [ "$HAVE_IP6" = "1" ] && ! ip6tables -C INPUT -p udp --dport "$vdport" -j ACCEPT 2>/dev/null; then
+                        msg_err "验证失败: sing-box 端口 $vit (UDP) 在 IPv6 上没有放行, 正在恢复封闭前的快照."
+                        ok=0; break
+                    fi
+                done
+            fi
+            # (c) 正在 UDP 监听的白名单端口, 逐个验单端口 UDP 规则
+            if [ "$ok" = "1" ]; then
+                for vup in $vudp_list; do
+                    if ! port_in_list "$vup" $wl; then continue; fi
+                    if ! iptables -C INPUT -p udp --dport "$vup" -j ACCEPT 2>/dev/null; then
+                        msg_err "验证失败: 白名单端口 $vup (UDP) 在 IPv4 上没有放行, 正在恢复封闭前的快照."
+                        ok=0; break
+                    fi
+                    if [ "$HAVE_IP6" = "1" ] && ! ip6tables -C INPUT -p udp --dport "$vup" -j ACCEPT 2>/dev/null; then
+                        msg_err "验证失败: 白名单端口 $vup (UDP) 在 IPv6 上没有放行, 正在恢复封闭前的快照."
+                        ok=0; break
+                    fi
+                done
+            fi
+        fi
         if [ "$ok" = "0" ]; then
             restore_latest_snapshot
             return 1
@@ -852,6 +995,9 @@ do_close() {
             elif [ "$pname" = "sshd" ]; then
                 prot_lines="$prot_lines
   $port  ${pname:--}  ${pdetail:--}  pid ${pids:--} (sshd 进程, 不能释放)"
+            elif [ "$pname" = "sing-box" ] || [ "$pname" = "xray" ] || [ "$pname" = "s-ui" ] || [ "$pname" = "nginx" ]; then
+                prot_lines="$prot_lines
+  $port  ${pname:--}  ${pdetail:--}  pid ${pids:--} (节点软件, 不能释放)"
             elif [ -n "$blocked" ]; then
                 prot_lines="$prot_lines
   $port  ${pname:--}  ${pdetail:--}  pid ${pids:--} (还占着白名单端口 $blocked)"
@@ -913,7 +1059,8 @@ $port  ${pname:--}  ${pdetail:--}  pid ${pids:--}"
     fi
     echo ""
     echo -e "${C_YELLOW}=== 第 4 步: 确认后封闭 ===${C_RESET}"
-    echo "将放行的端口: $(cat "$WHITELIST_FILE" | tr '\n' ' ')"
+    echo "将放行的端口 (每个端口都带备注, 正在用的节点端口一定在里面):"
+    show_whitelist_annotated "$(cat "$WHITELIST_FILE")"
     echo "其余所有入站端口将被封闭 (INPUT 默认 DROP)."
     echo "SSH 端口 $(sshd_ports | tr '\n' ' ')一定在白名单里, 不会把自己锁外面."
     printf '确认封闭吗? 输入 yes 继续: '
@@ -1299,13 +1446,47 @@ do_status() {
     fi
     echo ""
     echo "--- 白名单 ---"
-    cat "$WHITELIST_FILE" 2>/dev/null | tr '\n' ' '; echo ""
+    show_whitelist_annotated
     echo ""
     echo "--- 自动保留的端口 (开放期内新出现, 可在菜单 3 里取消) ---"
     cat "$AUTO_KEEP_FILE" 2>/dev/null | tr '\n' ' '; echo ""
     echo ""
     echo "--- 最近日志 ---"
     tail -n 15 "$LOG_FILE" 2>/dev/null || echo "(暂无日志)"
+}
+
+# 查看日志 (只看, 不改规则)
+do_log() {
+    while true; do
+        echo -e "${C_YELLOW}=== 查看日志 ($LOG_FILE) ===${C_RESET}"
+        echo "  1  最近 50 行"
+        echo "  2  全部日志"
+        echo "  3  清空日志"
+        echo "  0  返回"
+        echo -e "$C_RESET"
+        printf '请选择 [0-3]: '
+        local ans=""
+        read -r ans || ans=""
+        case "$ans" in
+            1) tail -n 50 "$LOG_FILE" 2>/dev/null || echo "(暂无日志)" ;;
+            2) cat "$LOG_FILE" 2>/dev/null || echo "(暂无日志)" ;;
+            3)
+                printf '确认清空日志吗? 输入 yes 继续: '
+                local c=""
+                read -r c || c=""
+                if [ "$c" = "yes" ]; then
+                    : > "$LOG_FILE" 2>/dev/null
+                    echo "日志已清空."
+                    log_msg "日志已清空"
+                else
+                    echo "已取消."
+                fi
+                ;;
+            0) return 0 ;;
+            *) echo "输入不对, 请输入 0-3." ;;
+        esac
+        echo ""
+    done
 }
 
 set_autoguard() {
@@ -1462,10 +1643,11 @@ show_menu() {
     echo "  7  一键升级 (从仓库拉最新版)"
     echo "  8  恢复防火墙 (回滚到之前改规则前的状态)"
     echo "  9  一键卸载 (恢复安装前防火墙, 删定时任务/脚本/配置/日志)"
+    echo "  10  查看日志"
     echo "  0  退出"
     echo "======================================"
     echo -e "$C_RESET"
-    printf '请选择 [0-9]: '
+    printf '请选择 [0-10]: '
 }
 
 main_menu() {
@@ -1487,15 +1669,16 @@ main_menu() {
             7) do_upgrade; echo ""; read -rp "按回车返回菜单..." _ ;;
             8) do_restore; echo ""; read -rp "按回车返回菜单..." _ ;;
             9) do_uninstall; exit 0 ;;
+            10) do_log; echo ""; read -rp "按回车返回菜单..." _ ;;
             0) exit 0 ;;
-            *) echo "输入不对, 请选 0-9"; sleep 1 ;;
+            *) echo "输入不对, 请选 0-10"; sleep 1 ;;
         esac
     done
 }
 
 usage() {
     echo "portguard $VERSION"
-    echo "用法: portguard [scan|open-all|close|allow|status|upgrade|restore|--autoclose|--autoguard|--uninstall]"
+    echo "用法: portguard [scan|open-all|close|allow|status|log|upgrade|restore|--autoclose|--autoguard|--uninstall]"
     echo "  不带参数打开菜单. 安装后快捷命令: sm"
 }
 
@@ -1507,6 +1690,7 @@ case "${1:-}" in
     close) do_close ;;
     allow) shift; do_allow_ports "$*" ;;
     status) do_status ;;
+    log) do_log ;;
     upgrade) do_upgrade ;;
     restore) need_root; do_restore ;;
     --autoclose) do_autoclose ;;
