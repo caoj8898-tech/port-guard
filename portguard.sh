@@ -1,6 +1,6 @@
 #!/bin/bash
 # portguard - VPS 端口自动扫描 / 封闭闲置端口 / 一键开放所有端口
-# 版本 v1.3
+# 版本 v1.6
 # 适用: Debian / Ubuntu (iptables / nft 后端均可用 iptables 命令)
 # 设计原则:
 #   1. SSH 端口永不封, 先备份防火墙再动规则, 封之前先列出未知监听端口让用户勾选
@@ -22,7 +22,7 @@
 #   portguard --autoguard   供每天定时任务调用: 重申白名单并记日志
 #   PORTGUARD_DRY_RUN=1 portguard close   演练模式, 只打印将执行的规则, 不真正改防火墙
 
-VERSION="v1.3"
+VERSION="v1.6"
 PROG="portguard"
 REPO_RAW="https://raw.githubusercontent.com/caoj8898-tech/port-guard/main"
 
@@ -33,6 +33,7 @@ USER_KEEP_FILE="$STATE_DIR/user-keep.conf"
 AUTO_KEEP_FILE="$STATE_DIR/auto-keep.conf"
 BACKUP_DIR="$STATE_DIR/backup"
 BACKUP_ORIG="$BACKUP_DIR/iptables.rules.orig"
+BACKUP_ORIG_V6="$BACKUP_DIR/ip6tables.rules.orig"
 LOG_FILE="/var/log/portguard.log"
 INSTALL_BIN="/usr/local/bin/portguard"
 
@@ -43,7 +44,10 @@ C_GREEN='\033[1;32m'
 C_YELLOW='\033[1;33m'
 C_RED='\033[1;31m'
 C_CYAN='\033[0;36m'
-C_RESET='\033[0m'
+# 正文默认绿色: C_RESET 回到绿色而不是终端默认白色
+C_RESET='\033[0;32m'
+# 退出时把终端颜色恢复成默认, 不然提示符一直是绿的
+trap 'printf "\033[0m"' EXIT
 
 DRY_RUN="${PORTGUARD_DRY_RUN:-0}"
 
@@ -104,6 +108,26 @@ fw() {
     "$@"
 }
 
+# 同一条规则同时下到 iptables 和 ip6tables (有 ip6tables 时才下 v6)
+# HAVE_IP6 第一次调用时检测并缓存
+fw46() {
+    fw iptables "$@"
+    if [ -z "$HAVE_IP6" ]; then
+        if command -v ip6tables >/dev/null 2>&1; then HAVE_IP6=1; else HAVE_IP6=0; fi
+    fi
+    if [ "$HAVE_IP6" = "1" ]; then fw ip6tables "$@"; fi
+    return 0
+}
+
+# 把某个防火墙 (iptables/ip6tables) 退到全放行
+_fw_accept_all() {
+    local cmd="$1"
+    fw "$cmd" -P INPUT ACCEPT 2>/dev/null || true
+    fw "$cmd" -P FORWARD ACCEPT 2>/dev/null || true
+    fw "$cmd" -P OUTPUT ACCEPT 2>/dev/null || true
+    fw "$cmd" -F 2>/dev/null || true
+}
+
 backup_firewall() {
     ensure_dirs
     if [ "$DRY_RUN" = "1" ]; then
@@ -120,25 +144,67 @@ backup_firewall() {
         fi
         log_msg "已备份安装前防火墙规则到 $BACKUP_ORIG"
     fi
-    # 每次改规则前再存一份带时间的快照, 方便回滚
+    if [ ! -f "$BACKUP_ORIG_V6" ]; then
+        if command -v ip6tables-save >/dev/null 2>&1; then
+            ip6tables-save > "$BACKUP_ORIG_V6" 2>/dev/null || echo "# empty" > "$BACKUP_ORIG_V6"
+        else
+            echo "# no firewall tool" > "$BACKUP_ORIG_V6"
+        fi
+    fi
+    # 每次改规则前再存一份带时间的快照, 方便回滚 (v4 和 v6 用同一个时间戳)
+    local ts
+    ts=$(date +%Y%m%d-%H%M%S)
     if command -v iptables-save >/dev/null 2>&1; then
-        iptables-save > "$BACKUP_DIR/iptables.rules.$(date +%Y%m%d-%H%M%S)" 2>/dev/null || true
+        iptables-save > "$BACKUP_DIR/iptables.rules.$ts" 2>/dev/null || true
+    fi
+    if command -v ip6tables-save >/dev/null 2>&1; then
+        ip6tables-save > "$BACKUP_DIR/ip6tables.rules.$ts" 2>/dev/null || true
     fi
     # 只留最近 10 份快照
     ls -t "$BACKUP_DIR"/iptables.rules.20* 2>/dev/null | tail -n +11 | xargs -r rm -f
+    ls -t "$BACKUP_DIR"/ip6tables.rules.20* 2>/dev/null | tail -n +11 | xargs -r rm -f
 }
 
 restore_firewall() {
-    if [ -s "$BACKUP_ORIG" ] && grep -qv "^# " "$BACKUP_ORIG" 2>/dev/null; then
-        if command -v iptables-restore >/dev/null 2>&1; then
-            iptables-restore < "$BACKUP_ORIG" 2>/dev/null && return 0
-        fi
+    local ok4=0 ok6=0
+    if [ -s "$BACKUP_ORIG" ] && grep -qv "^# " "$BACKUP_ORIG" 2>/dev/null && command -v iptables-restore >/dev/null 2>&1; then
+        iptables-restore < "$BACKUP_ORIG" 2>/dev/null && ok4=1
     fi
-    # 没有可用备份时退到全放行, 绝不把机器锁在 DROP 里
-    fw iptables -P INPUT ACCEPT 2>/dev/null || true
-    fw iptables -P FORWARD ACCEPT 2>/dev/null || true
-    fw iptables -P OUTPUT ACCEPT 2>/dev/null || true
-    fw iptables -F 2>/dev/null || true
+    if command -v ip6tables >/dev/null 2>&1; then
+        if [ -s "$BACKUP_ORIG_V6" ] && grep -qv "^# " "$BACKUP_ORIG_V6" 2>/dev/null && command -v ip6tables-restore >/dev/null 2>&1; then
+            ip6tables-restore < "$BACKUP_ORIG_V6" 2>/dev/null && ok6=1
+        fi
+    else
+        ok6=1
+    fi
+    # 没恢复上的那一份退到全放行, 绝不把机器锁在 DROP 里
+    [ "$ok4" = "0" ] && _fw_accept_all iptables
+    [ "$ok6" = "0" ] && _fw_accept_all ip6tables
+    return 0
+}
+
+# 恢复最近一次改规则前的快照 (backup_firewall 每次改规则前都会存一份)
+# 没有快照时退到安装前备份 / 全放行, 绝不把机器锁在 DROP 里
+restore_latest_snapshot() {
+    local latest latest6 restored4=0 restored6=0
+    latest=$(ls -t "$BACKUP_DIR"/iptables.rules.20* 2>/dev/null | head -n 1)
+    if [ -n "$latest" ] && [ -s "$latest" ] && command -v iptables-restore >/dev/null 2>&1; then
+        iptables-restore < "$latest" 2>/dev/null && restored4=1 && log_msg "已恢复快照 $latest"
+    fi
+    latest6=$(ls -t "$BACKUP_DIR"/ip6tables.rules.20* 2>/dev/null | head -n 1)
+    if [ -n "$latest6" ] && [ -s "$latest6" ] && command -v ip6tables-restore >/dev/null 2>&1; then
+        ip6tables-restore < "$latest6" 2>/dev/null && restored6=1 && log_msg "已恢复快照 $latest6"
+    fi
+    if [ "$restored4" = "0" ] && [ "$restored6" = "0" ]; then
+        # 两份都没恢复上, 退到安装前备份 / 全放行
+        restore_firewall
+        return 0
+    fi
+    # 只恢复上一份的, 另一份退到全放行
+    [ "$restored4" = "0" ] && _fw_accept_all iptables
+    if command -v ip6tables >/dev/null 2>&1 && [ "$restored6" = "0" ]; then
+        _fw_accept_all ip6tables
+    fi
     return 0
 }
 
@@ -160,37 +226,111 @@ list_listening() {
     }' | sort -u -n
 }
 
-# 带进程名的监听表, 输出: "端口 协议 进程名"
+# 带进程名和详情的监听表, 输出: "端口 协议 进程名 详情"
+# 详情 = 程序路径, sing-box/xray 端口再加节点类型 (读配置文件查)
 list_listening_verbose() {
+    local sb_map xr_map exe detail t tg
+    sb_map=$(singbox_port_types)
+    xr_map=$(xray_port_protocols)
     ss -tulnpH 2>/dev/null | awk '
     {
         proto=$1
         local_addr=$5
         if (local_addr ~ /^127\./ || local_addr ~ /^\[::1\]/) next
         proc=$0
-        name="-"
+        name="-"; pid=""
         if (match(proc, /users:\(\("([^"]+)"/)) {
-            name=substr(proc, RSTART+9, RLENGTH-11)
+            name=substr(proc, RSTART+9, RLENGTH-10)
             sub(/".*/, "", name)
+            if (name == "sui") name = "s-ui"
+        }
+        if (match(proc, /pid=[0-9]+/)) {
+            pid=substr(proc, RSTART+4, RLENGTH-4)
         }
         n=split(local_addr, a, ":")
         port=a[n]
         gsub(/[^0-9]/, "", port)
         if (port == "") next
-        print port, proto, name
-    }' | sort -u -n -k1,1
+        if (pid == "") pid = "-"
+        print port, proto, name, pid
+    }' | sort -u -n -k1,1 | while read -r port proto name pid; do
+        exe="-"
+        if [ -n "$pid" ] && [ -e "/proc/$pid/exe" ]; then
+            exe=$(readlink "/proc/$pid/exe" 2>/dev/null || echo "-")
+        fi
+        detail="$exe"
+        if [ "$name" = "sing-box" ]; then
+            t=$(echo "$sb_map" | awk -v p="$port" '$1==p {print $2; exit}')
+            tg=$(echo "$sb_map" | awk -v p="$port" '$1==p {print $3; exit}')
+            [ -n "$t" ] && detail="$exe $t"
+            [ -n "$tg" ] && [ "$tg" != "$t" ] && detail="$detail ($tg)"
+        elif [ "$name" = "xray" ]; then
+            t=$(echo "$xr_map" | awk -v p="$port" '$1==p {print $2; exit}')
+            [ -n "$t" ] && detail="$exe $t"
+        fi
+        printf '%s %s %s %s %s\n' "$port" "$proto" "$name" "$pid" "$detail"
+    done
 }
 
-sshd_port() {
-    local p=""
-    # 1) 正在跑的 sshd 实际监听端口最可信
-    p=$(ss -tlnpH 2>/dev/null | grep -i sshd | awk '{n=split($4,a,":"); print a[n]}' | grep -E '^[0-9]+$' | head -n 1)
-    # 2) 配置文件
-    if [ -z "$p" ] && [ -f /etc/ssh/sshd_config ]; then
-        p=$(grep -Ei '^[[:space:]]*Port[[:space:]]+[0-9]+' /etc/ssh/sshd_config | head -n 1 | awk '{print $2}')
+# 从配置文件里读 Port (忽略注释行, 只取端口号)
+_sshd_config_ports() {
+    grep -iE '^[[:space:]]*Port[[:space:]]+[0-9]+' "$1" 2>/dev/null | awk '{print $2}' | grep -E '^[0-9]+$'
+}
+
+# 发现所有 SSH 端口 (多来源取并集, 宁可多放一个, 绝不错放):
+# 1) 正在跑的 sshd 实际监听端口 2) sshd_config 里的 Port (含 Include 的文件和 sshd_config.d/)
+# 3) 当前 SSH 会话连进来的端口 (SSH_CONNECTION 第 4 段)
+# 注意: 没有兜底 22 — 找不到任何 SSH 证据时返回空, 调用方必须拒绝封闭 (SSH 高于一切)
+sshd_ports() {
+    local found=""
+    local p
+    # 1) 正在跑的 sshd
+    for p in $(ss -tlnpH 2>/dev/null | grep -i sshd | awk '{n=split($5,a,":"); print a[n]}' | grep -E '^[0-9]+$' | sort -n -u); do
+        found="$found
+$p"
+    done
+    # 2) sshd_config 里的 Port
+    if [ -f /etc/ssh/sshd_config ]; then
+        for p in $(_sshd_config_ports /etc/ssh/sshd_config); do
+            found="$found
+$p"
+        done
+        # Include 进来的文件 (一行可写多个路径)
+        local inc f
+        for inc in $(grep -iE '^[[:space:]]*Include[[:space:]]+' /etc/ssh/sshd_config 2>/dev/null | awk '{$1=""; print $0}'); do
+            for f in $inc; do
+                [ -f "$f" ] || continue
+                for p in $(_sshd_config_ports "$f"); do
+                    found="$found
+$p"
+                done
+            done
+        done
     fi
-    [ -n "$p" ] || p=22
-    echo "$p"
+    # sshd_config.d/ 下的文件 (Debian/Ubuntu 默认 Include)
+    local f
+    for f in /etc/ssh/sshd_config.d/*.conf; do
+        [ -f "$f" ] || continue
+        for p in $(_sshd_config_ports "$f"); do
+            found="$found
+$p"
+        done
+    done
+    # 3) 当前 SSH 会话的端口
+    if [ -n "$SSH_CONNECTION" ]; then
+        p=$(echo "$SSH_CONNECTION" | awk '{print $4}')
+        case "$p" in
+            ''|*[!0-9]*) ;;
+            *) found="$found
+$p" ;;
+        esac
+    fi
+    echo "$found" | grep -E '^[0-9]+$' | sort -n -u
+}
+
+# 兼容: 只要第一个 SSH 端口 (展示用)
+sshd_port() {
+    sshd_ports | head -n 1
 }
 
 singbox_ports() {
@@ -234,6 +374,79 @@ fanout_ports() {
     fi
 }
 
+# sing-box 入站端口 -> 类型和 tag, 每行 "端口 类型 tag" (读配置文件)
+singbox_port_types() {
+    [ -f /etc/sing-box/config.json ] || return 0
+    command -v python3 >/dev/null 2>&1 || return 0
+    python3 -c '
+import json, sys
+try:
+    cfg = json.load(open("/etc/sing-box/config.json"))
+except Exception:
+    sys.exit(0)
+for ib in cfg.get("inbounds", []):
+    p = ib.get("listen_port")
+    if isinstance(p, int):
+        print(p, ib.get("type", ""), ib.get("tag", ""))
+' 2>/dev/null
+}
+
+# fanout xray 入站端口 -> 协议, 每行 "端口 协议" (读配置文件)
+xray_port_protocols() {
+    [ -f /var/lib/fanout/xray.json ] || return 0
+    command -v python3 >/dev/null 2>&1 || return 0
+    python3 -c '
+import json, sys
+try:
+    cfg = json.load(open("/var/lib/fanout/xray.json"))
+except Exception:
+    sys.exit(0)
+for ib in cfg.get("inbounds", []):
+    p = ib.get("port")
+    if isinstance(p, int):
+        print(p, ib.get("protocol", ""))
+' 2>/dev/null
+}
+
+# 端口当前被哪些 pid 占着, 每行一个 pid
+port_pids() {
+    local p="$1"
+    ss -tulnpH 2>/dev/null | awk -v p="$p" '
+    {
+        n=split($5, a, ":"); port=a[n]; gsub(/[^0-9]/, "", port)
+        if (port != p) next
+        line=$0
+        while (match(line, /pid=[0-9]+/)) {
+            print substr(line, RSTART+4, RLENGTH-4)
+            line=substr(line, RSTART+RLENGTH)
+        }
+    }' | sort -n -u
+}
+
+# pid 当前占着哪些监听端口, 每行一个
+pid_ports() {
+    local target="$1"
+    ss -tulnpH 2>/dev/null | awk -v target="$target" '
+    {
+        n=split($5, a, ":"); port=a[n]; gsub(/[^0-9]/, "", port)
+        if (port == "") next
+        line=$0
+        while (match(line, /pid=[0-9]+/)) {
+            p=substr(line, RSTART+4, RLENGTH-4)
+            if (p == target) { print port; break }
+            line=substr(line, RSTART+RLENGTH)
+        }
+    }' | sort -n -u
+}
+
+# iptables --dport 只认冒号范围 ("40000:40100"), 白名单里是横杠 ("40000-40100"), 这里转换
+port_range_iptables() {
+    case "$1" in
+        *-*) echo "${1%-*}:${1#*-}" ;;
+        *) echo "$1" ;;
+    esac
+}
+
 # 端口是否在白名单里 (支持单个端口和 a-b 范围)
 port_in_list() {
     local port="$1"; shift
@@ -258,8 +471,8 @@ port_in_list() {
 build_whitelist() {
     local out=""
     local ssh_p
-    ssh_p=$(sshd_port)
-    out="$out
+    ssh_p=$(sshd_ports)
+    [ -n "$ssh_p" ] && out="$out
 $ssh_p"
     # 常用端口
     out="$out
@@ -324,12 +537,12 @@ do_scan() {
     wl=$(cat "$WHITELIST_FILE" 2>/dev/null)
     auto_keep=$(cat "$AUTO_KEEP_FILE" 2>/dev/null)
     echo -e "${C_YELLOW}=== 正在监听的端口 (ss -tulnp) ===${C_RESET}"
-    printf '%-8s %-6s %-10s %s\n' "端口" "协议" "状态" "进程"
-    local line port proto name status
-    while read -r port proto name; do
+    printf '%-8s %-6s %-10s %-12s %s\n' "端口" "协议" "状态" "进程" "详情"
+    local line port proto name pid status detail
+    while read -r port proto name pid detail; do
         [ -z "$port" ] && continue
         if port_in_list "$port" $auto_keep; then status="自动保留"; elif port_in_list "$port" $wl; then status="白名单"; else status="未知"; fi
-        printf '%-8s %-6s %-10s %s\n' "$port" "$proto" "$status" "$name"
+        printf '%-8s %-6s %-10s %-12s %s\n' "$port" "$proto" "$status" "$name" "$detail"
     done <<EOF
 $(list_listening_verbose)
 EOF
@@ -348,6 +561,42 @@ unknown_listening_ports() {
     done
 }
 
+# 结束占着端口的程序, 把端口空出来: 先 SIGTERM, 3 秒后还活着再 SIGKILL, 最后确认端口已空
+# 用法: release_port 端口 pid1 pid2...
+# 杀之前会重新确认 pid 还占着这个端口, 防止 pid 已复用或进程已退出
+release_port() {
+    local port="$1"; shift
+    if [ "$#" -eq 0 ]; then
+        echo "  端口 $port: 没有找到占用进程, 跳过."
+        return 1
+    fi
+    if [ "$DRY_RUN" = "1" ]; then
+        echo "[DRY RUN] 会结束端口 $port 的进程: $* (实际不执行)"
+        return 0
+    fi
+    local pid fresh ok=0
+    for pid in "$@"; do
+        [ "$pid" = "-" ] && continue
+        fresh=$(port_pids "$port")
+        echo "$fresh" | grep -qx "$pid" || { echo "  端口 $port: pid $pid 已不在该端口上, 跳过."; continue; }
+        kill -TERM "$pid" 2>/dev/null || { echo "  端口 $port: 结束 pid $pid 失败 (权限不足或进程已退出)."; continue; }
+        ok=1
+    done
+    [ "$ok" = "0" ] && return 1
+    sleep 3
+    for pid in "$@"; do
+        [ "$pid" = "-" ] && continue
+        kill -0 "$pid" 2>/dev/null && kill -KILL "$pid" 2>/dev/null
+    done
+    sleep 1
+    if ss -tulnH 2>/dev/null | awk -v p="$port" '{n=split($5,a,":"); gsub(/[^0-9]/,"",a[n]); if (a[n]==p) found=1} END {exit !found}'; then
+        echo "  端口 $port 还被占着, 释放失败."
+        return 1
+    fi
+    echo "  端口 $port 已释放."
+    return 0
+}
+
 # ---------- 封闭 ----------
 apply_close_rules() {
     local wl="$1"
@@ -357,37 +606,115 @@ apply_close_rules() {
         msg_err "没找到 iptables 或 nft, 装不上防火墙规则"
         return 1
     fi
+    # 硬检查: 白名单是空的, 坚决不封 (白名单坏了也不能把自己锁外面)
+    if [ -z "$(echo "$wl" | tr -d ' \n\t')" ]; then
+        msg_err "白名单是空的, 拒绝封闭, 规则没有改动."
+        return 1
+    fi
+    # SSH 高于白名单: SSH 端口是独立保障, 不是白名单里的一项
+    # 多来源发现所有 SSH 端口; 一个都找不到就拒绝封闭, 绝不赌
+    local ssh_ports
+    ssh_ports=$(sshd_ports)
+    if [ -z "$(echo "$ssh_ports" | tr -d ' \n\t')" ]; then
+        msg_err "没找到任何 SSH 端口 (sshd 没在跑、也没有配置文件和 SSH 会话), 为防止把自己锁外面, 拒绝封闭, 规则没有改动."
+        return 1
+    fi
+    # SSH 端口也放进白名单 (保持白名单完整, 供菜单 3/状态显示用)
+    local sp
+    for sp in $ssh_ports; do
+        if ! port_in_list "$sp" $wl; then
+            wl="$wl
+$sp"
+            log_msg "封闭时补上 SSH 端口 $sp (白名单里没有)"
+        fi
+    done
     backup_firewall
     log_msg "封闭闲置端口, 白名单: $(echo "$wl" | tr '\n' ' ')"
-    # 先放行, 再收紧: 避免中间状态把自己锁外面
-    fw iptables -P INPUT ACCEPT
-    fw iptables -P FORWARD DROP
-    fw iptables -P OUTPUT ACCEPT
-    fw iptables -F INPUT 2>/dev/null || true
-    fw iptables -F FORWARD 2>/dev/null || true
+    # 先放行, 再收紧: 避免中间状态把自己锁外面 (v4 和 v6 同一套规则)
+    fw46 -P INPUT ACCEPT
+    fw46 -P FORWARD DROP
+    fw46 -P OUTPUT ACCEPT
+    fw46 -F INPUT 2>/dev/null || true
+    fw46 -F FORWARD 2>/dev/null || true
     # 本机回环 + 已建立连接, 永远放行
-    fw iptables -A INPUT -i lo -j ACCEPT
-    fw iptables -A INPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+    fw46 -A INPUT -i lo -j ACCEPT
+    fw46 -A INPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
     fw iptables -A INPUT -p icmp --icmp-type echo-request -m limit --limit 5/s -j ACCEPT
-    # 白名单: TCP 全放, UDP 只放 sing-box 段和 Hy2 跳段 (其余 UDP 不放, 避免误放数据库类 UDP)
+    if command -v ip6tables >/dev/null 2>&1; then
+        fw ip6tables -A INPUT -p ipv6-icmp --icmpv6-type echo-request -m limit --limit 5/s -j ACCEPT
+    fi
+    # SSH 端口先放行 (高于白名单, 独立保障)
+    local sp
+    for sp in $ssh_ports; do
+        fw46 -A INPUT -p tcp --dport "$sp" -j ACCEPT
+    done
+    # 白名单: TCP 全放 (范围端口转成 iptables 认的冒号写法; SSH 端口上面已放, 这里跳过, 避免重复规则)
     local item
     for item in $wl; do
-        fw iptables -A INPUT -p tcp --dport "$item" -j ACCEPT
+        if port_in_list "$item" $ssh_ports; then continue; fi
+        fw46 -A INPUT -p tcp --dport "$(port_range_iptables "$item")" -j ACCEPT
     done
-    # UDP: 只放 sing-box 读出来的端口和跳段, 以及 80/443 不需要 UDP
+    # UDP: sing-box 的端口和跳段照旧放行
     local sb
     sb=$(singbox_ports)
     for item in $sb; do
-        fw iptables -A INPUT -p udp --dport "$item" -j ACCEPT
+        fw46 -A INPUT -p udp --dport "$(port_range_iptables "$item")" -j ACCEPT
+    done
+    # UDP: 白名单里正在 UDP 监听的端口也放行 (自动保留/手动放行的 UDP 服务才不会被误封)
+    local udp_listening p
+    udp_listening=$(ss -ulnH 2>/dev/null | awk '{n=split($5,a,":"); p=a[n]; gsub(/[^0-9]/,"",p); if (p!="") print p}' | sort -n -u)
+    for p in $udp_listening; do
+        if port_in_list "$p" $wl; then
+            fw46 -A INPUT -p udp --dport "$p" -j ACCEPT
+        fi
     done
     # 默认拒绝其余入站 (REJECT 比 DROP 好排错, 但扫描器能立刻知道端口关了; 用 DROP 更安静)
-    fw iptables -P INPUT DROP
+    fw46 -P INPUT DROP
     if [ "$DRY_RUN" != "1" ]; then
-        # 规则落盘, 重启后还在
+        # 封完验证: 每个 SSH 端口都必须放行、INPUT 必须是 DROP (v4 和 v6 都验), 否则恢复快照
+        local ok=1
+        for sp in $ssh_ports; do
+            if ! iptables -C INPUT -p tcp --dport "$sp" -j ACCEPT 2>/dev/null; then
+                msg_err "验证失败: SSH 端口 $sp 没有放行, 正在恢复封闭前的快照."
+                ok=0
+                break
+            fi
+        done
+        if [ "$ok" = "1" ]; then
+            local policy
+            policy=$(iptables -S INPUT 2>/dev/null | head -n 1)
+            if [ "$policy" != "-P INPUT DROP" ]; then
+                msg_err "验证失败: INPUT 策略不是 DROP ($policy), 正在恢复封闭前的快照."
+                ok=0
+            fi
+        fi
+        if [ "$ok" = "1" ] && [ "$HAVE_IP6" = "1" ]; then
+            for sp in $ssh_ports; do
+                if ! ip6tables -C INPUT -p tcp --dport "$sp" -j ACCEPT 2>/dev/null; then
+                    msg_err "验证失败: IPv6 上 SSH 端口 $sp 没有放行, 正在恢复封闭前的快照."
+                    ok=0
+                    break
+                fi
+            done
+            if [ "$ok" = "1" ]; then
+                local policy6
+                policy6=$(ip6tables -S INPUT 2>/dev/null | head -n 1)
+                if [ "$policy6" != "-P INPUT DROP" ]; then
+                    msg_err "验证失败: IPv6 INPUT 策略不是 DROP ($policy6), 正在恢复封闭前的快照."
+                    ok=0
+                fi
+            fi
+        fi
+        if [ "$ok" = "0" ]; then
+            restore_latest_snapshot
+            return 1
+        fi
+        # 规则落盘, 重启后还在 (v4 和 v6 都存)
         if command -v netfilter-persistent >/dev/null 2>&1; then
             netfilter-persistent save >/dev/null 2>&1 || true
         elif command -v iptables-save >/dev/null 2>&1 && [ -d /etc/iptables ]; then
             iptables-save > /etc/iptables/rules.v4 2>/dev/null || true
+            command -v ip6tables-save >/dev/null 2>&1 && ip6tables-save > /etc/iptables/rules.v6 2>/dev/null || true
         fi
     fi
     state_set MODE closed
@@ -404,8 +731,9 @@ do_close() {
     echo -e "${C_YELLOW}=== 第 1 步: 扫描 ===${C_RESET}"
     do_scan
     echo ""
-    local unknown
+    local unknown verbose
     unknown=$(unknown_listening_ports)
+    verbose=$(list_listening_verbose)
     if [ -n "$unknown" ]; then
         echo -e "${C_YELLOW}=== 第 2 步: 未知监听端口, 请勾选要保留的 ===${C_RESET}"
         echo "下面这些端口正在监听, 但不在白名单里. 可能是你新装的软件."
@@ -413,19 +741,21 @@ do_close() {
         local i=1
         local port
         for port in $unknown; do
-            local pname
-            pname=$(list_listening_verbose | awk -v p="$port" '$1==p {print $3; exit}')
-            printf '  %d) %s  %s\n' "$i" "$port" "${pname:--}"
+            local pname pdetail
+            pname=$(echo "$verbose" | awk -v p="$port" '$1==p {print $3; exit}')
+            pdetail=$(echo "$verbose" | awk -v p="$port" '$1==p {for(j=5;j<=NF;j++){printf "%s%s",$j,(j<NF?" ":"")}; exit}')
+            printf '  %d) %s  %s  %s\n' "$i" "$port" "${pname:--}" "${pdetail:--}"
             i=$((i+1))
         done
         echo "  输入要保留的编号, 多个用逗号或空格隔开, 支持 1-3 这样的范围"
-        echo "  输入 all 保留全部, 直接回车 = 一个都不保留"
+        echo "  输入 all 保留全部, 直接回车 = 一个都不保留, 输入 0 退出 (不封闭)"
         local tries=0 ans="" chosen=""
         while [ "$tries" -lt 3 ]; do
             printf '保留哪些? > '
             read -r ans || ans=""
             case "$ans" in
                 "") break ;;
+                0) echo "已取消, 没有改防火墙规则."; return 0 ;;
                 all|ALL) echo "$unknown" | tr ' ' '\n' >> "$USER_KEEP_FILE"; break ;;
                 *)
                     if chosen=$(parse_selection "$ans" "$unknown"); then
@@ -453,19 +783,21 @@ do_close() {
         echo -e "${C_YELLOW}=== 第 2 步补充: 自动保留的端口复查 ===${C_RESET}"
         echo "下面这些是之前开放期内新出现、自动封回时保留下来的端口."
         local i=1
-        local port pname
+        local port pname pdetail
         for port in $autokept; do
-            pname=$(list_listening_verbose | awk -v p="$port" '$1==p {print $3; exit}')
-            printf '  %d) %s  %s\n' "$i" "$port" "${pname:--}"
+            pname=$(echo "$verbose" | awk -v p="$port" '$1==p {print $3; exit}')
+            pdetail=$(echo "$verbose" | awk -v p="$port" '$1==p {for(j=5;j<=NF;j++){printf "%s%s",$j,(j<NF?" ":"")}; exit}')
+            printf '  %d) %s  %s  %s\n' "$i" "$port" "${pname:--}" "${pdetail:--}"
             i=$((i+1))
         done
         echo "  输入编号取消保留 (多个用逗号或空格隔开, 支持 1-3; 输入 all 全部取消)"
-        echo "  直接回车 = 全部继续保留"
+        echo "  直接回车 = 全部继续保留, 输入 0 退出 (不封闭)"
         printf '取消保留哪些? > '
         local ans2="" removed=""
         read -r ans2 || ans2=""
         case "$ans2" in
             "") ;;
+            0) echo "已取消, 没有改防火墙规则."; return 0 ;;
             all|ALL)
                 : > "$AUTO_KEEP_FILE"
                 echo "已取消全部自动保留."
@@ -483,11 +815,107 @@ do_close() {
                 ;;
         esac
     fi
+    # 第 3 步: 释放端口 (可选): 结束占着要封端口的程序, 把端口空出来
+    local to_close
+    to_close=$(unknown_listening_ports)
+    if [ -n "$to_close" ]; then
+        echo ""
+        echo -e "${C_YELLOW}=== 第 3 步: 释放端口 (可选) ===${C_RESET}"
+        echo "下面这些端口马上要封. 封只是防火墙挡住, 程序还在跑, 端口还被占着, 别的程序用不了."
+        echo "这里可以同时结束占着端口的程序, 把端口空出来给别的程序用."
+        local wl2 verbose2
+        wl2=$(cat "$WHITELIST_FILE" 2>/dev/null)
+        verbose2=$(list_listening_verbose)
+        local ssh_ports
+        ssh_ports=$(sshd_ports)
+        local releasable="" rel_lines="" prot_lines=""
+        local port
+        for port in $to_close; do
+            local pname pdetail pids pid blocked also pp
+            pname=$(echo "$verbose2" | awk -v p="$port" '$1==p {print $3; exit}')
+            pdetail=$(echo "$verbose2" | awk -v p="$port" '$1==p {for(j=5;j<=NF;j++){printf "%s%s",$j,(j<NF?" ":"")}; exit}')
+            pids=$(port_pids "$port" | tr '\n' ' ' | sed 's/ $//')
+            blocked=""; also=""
+            for pid in $pids; do
+                [ "$pid" = "-" ] && continue
+                for pp in $(pid_ports "$pid"); do
+                    [ "$pp" = "$port" ] && continue
+                    if port_in_list "$pp" $wl2; then blocked="$blocked $pp"; else also="$also $pp"; fi
+                done
+            done
+            blocked=$(echo "$blocked" | tr ' ' '\n' | grep -E '^[0-9]+$' | sort -n -u | tr '\n' ' ' | sed 's/ $//')
+            also=$(echo "$also" | tr ' ' '\n' | grep -E '^[0-9]+$' | sort -n -u | tr '\n' ' ' | sed 's/ $//')
+            # SSH 端口和 sshd 进程永远不能释放 (SSH 高于一切)
+            if port_in_list "$port" $ssh_ports; then
+                prot_lines="$prot_lines
+  $port  ${pname:--}  ${pdetail:--}  pid ${pids:--} (SSH 端口, 不能释放)"
+            elif [ "$pname" = "sshd" ]; then
+                prot_lines="$prot_lines
+  $port  ${pname:--}  ${pdetail:--}  pid ${pids:--} (sshd 进程, 不能释放)"
+            elif [ -n "$blocked" ]; then
+                prot_lines="$prot_lines
+  $port  ${pname:--}  ${pdetail:--}  pid ${pids:--} (还占着白名单端口 $blocked)"
+            else
+                releasable="$releasable $port"
+                if [ -n "$also" ]; then
+                    rel_lines="$rel_lines
+$port  ${pname:--}  ${pdetail:--}  pid ${pids:--} (还占着 $also, 杀了会一起释放)"
+                else
+                    rel_lines="$rel_lines
+$port  ${pname:--}  ${pdetail:--}  pid ${pids:--}"
+                fi
+            fi
+        done
+        releasable=$(echo "$releasable" | sed 's/^ //')
+        if [ -n "$releasable" ]; then
+            echo "可释放:"
+            local i=1
+            echo "$rel_lines" | while read -r line; do
+                [ -z "$line" ] && continue
+                printf '  %d) %s\n' "$i" "$line"
+                i=$((i+1))
+            done
+            echo "  输入要释放的编号, 多个用逗号或空格隔开, 支持 1-3 这样的范围"
+            echo "  输入 all 全部释放, 直接回车 = 一个都不释放, 输入 0 退出 (不封闭)"
+            local tries=0 ans="" chosen=""
+            while [ "$tries" -lt 3 ]; do
+                printf '释放哪些? > '
+                read -r ans || ans=""
+                case "$ans" in
+                    "") break ;;
+                    0) echo "已取消, 没有改防火墙规则."; return 0 ;;
+                    all|ALL) chosen="$releasable"; break ;;
+                    *)
+                        if chosen=$(parse_selection "$ans" "$releasable"); then
+                            break
+                        fi
+                        tries=$((tries+1))
+                        [ "$tries" -lt 3 ] && echo "输入不对, 再试一次 (还剩 $((3-tries)) 次)"
+                        ;;
+                esac
+            done
+            if [ "$tries" -ge 3 ]; then
+                echo "输错 3 次, 这次不释放任何端口."
+                chosen=""
+            fi
+            for port in $chosen; do
+                local pids
+                pids=$(port_pids "$port")
+                release_port "$port" $pids
+            done
+        else
+            echo "没有可释放的端口."
+        fi
+        if [ -n "$prot_lines" ]; then
+            echo "不能释放 (程序还占着白名单端口, 杀了会影响正常服务):"
+            echo "$prot_lines" | while read -r line; do [ -n "$line" ] && echo "  $line"; done
+        fi
+    fi
     echo ""
-    echo -e "${C_YELLOW}=== 第 3 步: 确认后封闭 ===${C_RESET}"
+    echo -e "${C_YELLOW}=== 第 4 步: 确认后封闭 ===${C_RESET}"
     echo "将放行的端口: $(cat "$WHITELIST_FILE" | tr '\n' ' ')"
     echo "其余所有入站端口将被封闭 (INPUT 默认 DROP)."
-    echo "SSH 端口 $(sshd_port) 一定在白名单里, 不会把自己锁外面."
+    echo "SSH 端口 $(sshd_ports | tr '\n' ' ')一定在白名单里, 不会把自己锁外面."
     printf '确认封闭吗? 输入 yes 继续: '
     local confirm=""
     read -r confirm || confirm=""
@@ -578,11 +1006,12 @@ do_allow_ports() {
     local ans="${1:-}"
     if [ -z "$ans" ]; then
         echo "输入端口号, 多个用逗号或空格隔开, 支持 9000-9010 这样的范围"
-        echo "直接回车 = 取消"
+        echo "直接回车或输入 0 = 取消"
         printf '放行哪些端口? > '
         read -r ans || ans=""
         [ -z "$ans" ] && { echo "已取消."; return 0; }
     fi
+    [ "$ans" = "0" ] && { echo "已取消."; return 0; }
     local ports new_ports
     if ! ports=$(parse_port_list "$ans"); then
         msg_err "输入不对, 只要 1-65535 的端口号, 范围一次最多 200 个."
@@ -607,12 +1036,13 @@ do_allow_ports() {
         else
             local p
             for p in $new_ports; do
-                fw iptables -A INPUT -p tcp --dport "$p" -j ACCEPT 2>/dev/null || true
+                fw46 -A INPUT -p tcp --dport "$p" -j ACCEPT 2>/dev/null || true
             done
             if command -v netfilter-persistent >/dev/null 2>&1; then
                 netfilter-persistent save >/dev/null 2>&1 || true
             elif command -v iptables-save >/dev/null 2>&1 && [ -d /etc/iptables ]; then
                 iptables-save > /etc/iptables/rules.v4 2>/dev/null || true
+                command -v ip6tables-save >/dev/null 2>&1 && ip6tables-save > /etc/iptables/rules.v6 2>/dev/null || true
             fi
         fi
     fi
@@ -674,11 +1104,11 @@ do_open_all() {
     local confirm=""
     read -r confirm || confirm=""
     if [ "$confirm" != "yes" ]; then echo "已取消."; return 0; fi
-    fw iptables -P INPUT ACCEPT
-    fw iptables -P FORWARD ACCEPT
-    fw iptables -P OUTPUT ACCEPT
-    fw iptables -F INPUT 2>/dev/null || true
-    fw iptables -F FORWARD 2>/dev/null || true
+    fw46 -P INPUT ACCEPT
+    fw46 -P FORWARD ACCEPT
+    fw46 -P OUTPUT ACCEPT
+    fw46 -F INPUT 2>/dev/null || true
+    fw46 -F FORWARD 2>/dev/null || true
     state_set MODE open-all
     state_set OPEN_ALL_UNTIL "$until"
     log_msg "已开放所有端口, 将于 $(date -d "@$until" '+%Y-%m-%d %H:%M:%S') 自动封回"
@@ -751,6 +1181,96 @@ do_autoguard() {
     fi
 }
 
+# 恢复防火墙: 列出每次改规则前的快照 + 安装前备份, 选一个恢复 (恢复后立即生效)
+do_restore() {
+    need_root
+    ensure_dirs
+    echo -e "${C_YELLOW}=== 恢复防火墙 ===${C_RESET}"
+    echo "每次改规则前都存了一份快照, 选一个恢复 (恢复后立即生效)."
+    local snaps
+    snaps=$(ls -t "$BACKUP_DIR"/iptables.rules.20* 2>/dev/null)
+    local i=1
+    local f ts
+    for f in $snaps; do
+        ts=$(basename "$f" | sed 's/^iptables.rules\.//; s/^\([0-9]\{4\}\)\([0-9]\{2\}\)\([0-9]\{2\}\)-\([0-9]\{2\}\)\([0-9]\{2\}\)\([0-9]\{2\}\)$/\1-\2-\3 \4:\5:\6/')
+        printf '  %d) %s  改规则前快照\n' "$i" "$ts"
+        i=$((i+1))
+    done
+    local n_snaps=$((i-1))
+    if [ -f "$BACKUP_ORIG" ] && grep -q '^\*filter' "$BACKUP_ORIG" 2>/dev/null; then
+        printf '  %d) 安装前备份 (刚装 portguard 时的防火墙状态)\n' "$i"
+        i=$((i+1))
+    fi
+    local total=$((i-1))
+    if [ "$total" -eq 0 ]; then
+        echo "没有可恢复的快照."
+        return 0
+    fi
+    echo "  输入编号恢复, 直接回车或输入 0 = 取消"
+    local tries=0 ans=""
+    while [ "$tries" -lt 3 ]; do
+        printf '恢复哪一份? > '
+        read -r ans || ans=""
+        case "$ans" in
+            ""|0) echo "已取消."; return 0 ;;
+            *)
+                if [[ "$ans" =~ ^[0-9]+$ ]] && [ "$ans" -ge 1 ] && [ "$ans" -le "$total" ]; then
+                    break
+                fi
+                tries=$((tries+1))
+                [ "$tries" -lt 3 ] && echo "输入不对, 再试一次 (还剩 $((3-tries)) 次)"
+                ;;
+        esac
+    done
+    if [ "$tries" -ge 3 ]; then
+        echo "输错 3 次, 已取消."
+        return 0
+    fi
+    local choice_file
+    if [ "$ans" -le "$n_snaps" ]; then
+        choice_file=$(echo "$snaps" | sed -n "${ans}p")
+    else
+        choice_file="$BACKUP_ORIG"
+    fi
+    local choice_file6
+    choice_file6=$(echo "$choice_file" | sed 's/iptables\.rules\./ip6tables.rules./')
+    if [ "$DRY_RUN" = "1" ]; then
+        echo "[DRY RUN] 会恢复 $choice_file (实际不执行)"
+        [ -s "$choice_file6" ] && echo "[DRY RUN] 会同时恢复 $choice_file6 (实际不执行)"
+        return 0
+    fi
+    if [ ! -s "$choice_file" ] || ! command -v iptables-restore >/dev/null 2>&1; then
+        msg_err "恢复失败: 备份文件不可用或没有 iptables-restore."
+        return 1
+    fi
+    if ! iptables-restore < "$choice_file" 2>/dev/null; then
+        msg_err "恢复失败, 规则没有改动."
+        return 1
+    fi
+    if [ -s "$choice_file6" ] && command -v ip6tables-restore >/dev/null 2>&1; then
+        if ! ip6tables-restore < "$choice_file6" 2>/dev/null; then
+            msg_warn "IPv6 快照恢复失败, IPv6 规则没有改动 (IPv4 已恢复)."
+        fi
+    fi
+    # 恢复后按快照里的 INPUT 策略同步模式, 并落盘 (重启后还在)
+    local policy
+    policy=$(grep -E '^:INPUT ' "$choice_file" 2>/dev/null | head -n 1)
+    case "$policy" in
+        ":INPUT DROP"*) state_set MODE closed ;;
+        *) state_set MODE open-all; stop_open_all_timer ;;
+    esac
+    state_set OPEN_ALL_UNTIL 0
+    if command -v netfilter-persistent >/dev/null 2>&1; then
+        netfilter-persistent save >/dev/null 2>&1 || true
+    elif command -v iptables-save >/dev/null 2>&1 && [ -d /etc/iptables ]; then
+        iptables-save > /etc/iptables/rules.v4 2>/dev/null || true
+        command -v ip6tables-save >/dev/null 2>&1 && ip6tables-save > /etc/iptables/rules.v6 2>/dev/null || true
+    fi
+    log_msg "已恢复防火墙快照 $choice_file"
+    msg_ok "已恢复: $choice_file"
+    echo "当前模式: $(state_get MODE). 有问题再跑菜单 3 重新封闭, 或再恢复一份."
+}
+
 # ---------- 状态 / 自动守护开关 / 卸载 ----------
 do_status() {
     ensure_dirs
@@ -772,6 +1292,11 @@ do_status() {
     echo ""
     echo "--- 当前 INPUT 策略 ---"
     iptables -S INPUT 2>/dev/null | head -n 40 || nft list ruleset 2>/dev/null | head -n 40 || echo "无防火墙工具"
+    if command -v ip6tables >/dev/null 2>&1; then
+        echo ""
+        echo "--- 当前 INPUT 策略 (IPv6) ---"
+        ip6tables -S INPUT 2>/dev/null | head -n 40 || echo "无 IPv6 防火墙规则"
+    fi
     echo ""
     echo "--- 白名单 ---"
     cat "$WHITELIST_FILE" 2>/dev/null | tr '\n' ' '; echo ""
@@ -935,11 +1460,12 @@ show_menu() {
         echo "  6  开启自动守护 (每天自动扫描+自动封)"
     fi
     echo "  7  一键升级 (从仓库拉最新版)"
-    echo "  8  一键卸载 (恢复安装前防火墙, 删定时任务/脚本/配置/日志)"
+    echo "  8  恢复防火墙 (回滚到之前改规则前的状态)"
+    echo "  9  一键卸载 (恢复安装前防火墙, 删定时任务/脚本/配置/日志)"
     echo "  0  退出"
     echo "======================================"
     echo -e "$C_RESET"
-    printf '请选择 [0-8]: '
+    printf '请选择 [0-9]: '
 }
 
 main_menu() {
@@ -959,16 +1485,17 @@ main_menu() {
                 echo ""; read -rp "按回车返回菜单..." _
                 ;;
             7) do_upgrade; echo ""; read -rp "按回车返回菜单..." _ ;;
-            8) do_uninstall; exit 0 ;;
+            8) do_restore; echo ""; read -rp "按回车返回菜单..." _ ;;
+            9) do_uninstall; exit 0 ;;
             0) exit 0 ;;
-            *) echo "输入不对, 请选 0-8"; sleep 1 ;;
+            *) echo "输入不对, 请选 0-9"; sleep 1 ;;
         esac
     done
 }
 
 usage() {
     echo "portguard $VERSION"
-    echo "用法: portguard [scan|open-all|close|allow|status|upgrade|--autoclose|--autoguard|--uninstall]"
+    echo "用法: portguard [scan|open-all|close|allow|status|upgrade|restore|--autoclose|--autoguard|--uninstall]"
     echo "  不带参数打开菜单. 安装后快捷命令: sm"
 }
 
@@ -981,6 +1508,7 @@ case "${1:-}" in
     allow) shift; do_allow_ports "$*" ;;
     status) do_status ;;
     upgrade) do_upgrade ;;
+    restore) need_root; do_restore ;;
     --autoclose) do_autoclose ;;
     --autoguard) do_autoguard ;;
     --uninstall) do_uninstall ;;
