@@ -2,7 +2,7 @@
 # portguard v1.0 一键安装脚本
 # 用法 (在 VPS 上, root):
 #   bash install-portguard.sh
-#   或: curl -fsSL https://raw.githubusercontent.com/<你>/port-guard/main/install-portguard.sh | bash
+#   或: curl -fsSL https://raw.githubusercontent.com/caoj8898-tech/port-guard/main/install-portguard.sh | bash
 # 安装只装脚本, 不改任何防火墙规则. 装完先跑菜单 1 扫描, 确认白名单没问题再跑 3 封闭.
 set -e
 VERSION="v1.0"
@@ -28,7 +28,18 @@ for cmd in ss iptables; do
     fi
 done
 
-cp "$SRC_DIR/portguard.sh" "$BIN"
+# portguard.sh 优先用脚本旁边的本地文件；管道安装（curl | bash）时身边没有文件，就从仓库拉一个
+PG_SRC="$SRC_DIR/portguard.sh"
+if [ ! -f "$PG_SRC" ]; then
+    echo "本地没有 portguard.sh，正在从仓库下载..."
+    PG_SRC="$(mktemp)"
+    if ! curl -fsSL https://raw.githubusercontent.com/caoj8898-tech/port-guard/main/portguard.sh -o "$PG_SRC" || [ ! -s "$PG_SRC" ]; then
+        echo "下载 portguard.sh 失败，请检查网络或仓库地址"
+        exit 1
+    fi
+fi
+
+cp "$PG_SRC" "$BIN"
 chmod +x "$BIN"
 ln -sf "$BIN" /usr/local/bin/pg
 mkdir -p /etc/portguard/backup
