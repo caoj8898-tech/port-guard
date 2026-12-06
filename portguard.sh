@@ -1,6 +1,6 @@
 #!/bin/bash
 # portguard - VPS 端口自动扫描 / 封闭闲置端口 / 一键开放所有端口
-# 版本 v1.9
+# 版本 v1.10.1
 # 适用: Debian / Ubuntu (iptables / nft 后端均可用 iptables 命令)
 # 设计原则:
 #   1. SSH 端口永不封, 先备份防火墙再动规则, 封之前先列出未知监听端口让用户勾选
@@ -18,6 +18,15 @@
 #      sing-box 端口都没有时大声警告
 #   8. sing-box 端口从 config.json 和 conf/ 目录一起读: 正在跑的 sing-box 用
 #      -C /etc/sing-box/conf 目录加载配置, config.json 只是残留文件, 只读它会漏端口
+#   9. 白名单端口 TCP 和 UDP 都放行: UDP 服务 (Hy2/TUIC/s-ui 入站) 不能只靠
+#      一次 ss 快照来放行, 快照漏了规则就缺了、验证还跟着漏过去 (v1.9 就是这么
+#      断了 Hy2/TUIC); 白名单里的每个端口封闭时 TCP 和 UDP 规则都下, 验证时也
+#      逐条验. 节点识别再放宽: 单机代理进程 (hysteria/tuic/anytls 等) 都认,
+#      所有非回环 UDP 监听都认 (UDP 上都是正在用的服务); sing-box 配置目录从
+#      正在跑的进程 (-C 目录 / -c 文件) 里找, 不只认 config.json 和 conf/,
+#      别的服务器 (比如 Oracle) 布局不同也能读到
+#   10. v1.10.1: 手动放行 (菜单 4) 立刻下 TCP 和 UDP 两条规则, 不用等下次封闭
+#      才补 UDP; 安装提示和 README 里的菜单号按实际菜单改 (自动守护 6, 卸载 9)
 #
 # 用法:
 #   portguard            菜单
@@ -31,7 +40,7 @@
 #   portguard --autoguard   供每天定时任务调用: 重申白名单并记日志
 #   PORTGUARD_DRY_RUN=1 portguard close   演练模式, 只打印将执行的规则, 不真正改防火墙
 
-VERSION="v1.9"
+VERSION="v1.10.1"
 PROG="portguard"
 REPO_RAW="https://raw.githubusercontent.com/caoj8898-tech/port-guard/main"
 
@@ -342,11 +351,48 @@ sshd_port() {
     sshd_ports | head -n 1
 }
 
+# 读一个进程的启动参数 (cmdline 是 NUL 分隔, 转空格后输出); 读不到返回空, 不报错
+singbox_proc_args() {
+    local pid="$1"
+    tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null || true
+}
+
+# 正在跑的 sing-box 实际加载的配置来源 (从进程启动参数 -C 目录 / -c 文件读)
+# 有的机器配置不在 /etc/sing-box/config.json 和 conf/ (比如 Oracle),
+# 只认死路径会漏端口. 输出每行一个来源, 前缀 D: 是目录, F: 是单个文件, 已去重.
+# 进程没在跑、cmdline 读不到/是空的 (DD 上见过 tr 输出为空), 都返回空,
+# 调用方只用死路径兜底, 绝不报错、绝不挡住封闭.
+singbox_config_sources() {
+    local pid args prev a
+    command -v pgrep >/dev/null 2>&1 || return 0
+    for pid in $(pgrep -x sing-box 2>/dev/null); do
+        case "$pid" in ''|*[!0-9]*) continue ;; esac
+        args=$(singbox_proc_args "$pid")
+        [ -n "$args" ] || continue
+        prev=""
+        for a in $args; do
+            case "$prev" in
+                -C) [ -n "$a" ] && printf '%s\n' "D:$a" ;;
+                -c) [ -n "$a" ] && printf '%s\n' "F:$a" ;;
+            esac
+            # -C<目录> / -c<文件> 连写形式也认
+            case "$a" in
+                -C*) [ "${#a}" -gt 2 ] && printf '%s\n' "D:${a#-C}" ;;
+                -c*) [ "${#a}" -gt 2 ] && printf '%s\n' "F:${a#-c}" ;;
+            esac
+            prev="$a"
+        done
+    done | sort -u
+}
+
 singbox_ports() {
     # 从 /etc/sing-box/config.json 和 /etc/sing-box/conf/*.json 读真实端口, 这是最准的来源
     # (v1.9: 正在跑的 sing-box 用 -C /etc/sing-box/conf 目录加载配置, config.json 只是个
     #  635 字节的残留文件, 只有 1 个 listen_port; 只读它会漏掉所有节点端口)
     # (v1.8: 输出统一过一遍合法端口过滤, 引号残留/空行/垃圾值都进不了白名单和规则)
+    # (v1.10: 再加进程发现的配置来源, 布局不同的机器 (比如 Oracle) 也能读到)
+    local discovered=""
+    discovered=$(singbox_config_sources)
     {
     if [ -f /etc/sing-box/config.json ]; then
         grep -hoE '"listen_port"[[:space:]]*:[[:space:]]*[0-9]+' /etc/sing-box/config.json 2>/dev/null \
@@ -356,14 +402,34 @@ singbox_ports() {
         grep -hoE '"listen_port"[[:space:]]*:[[:space:]]*[0-9]+' /etc/sing-box/conf/*.json 2>/dev/null \
             | grep -oE '[0-9]+$'
     fi
+    # 正在跑的 sing-box 实际加载的配置 (-C 目录 / -c 文件); 和死路径重复的跳过
+    local src d f
+    for src in $discovered; do
+        case "$src" in
+            D:*)
+                d="${src#D:}"
+                [ -d "$d" ] || continue
+                [ "$d" = "/etc/sing-box/conf" ] && continue
+                grep -hoE '"listen_port"[[:space:]]*:[[:space:]]*[0-9]+' "$d"/*.json 2>/dev/null \
+                    | grep -oE '[0-9]+$'
+                ;;
+            F:*)
+                f="${src#F:}"
+                [ -f "$f" ] || continue
+                [ "$f" = "/etc/sing-box/config.json" ] && continue
+                grep -hoE '"listen_port"[[:space:]]*:[[:space:]]*[0-9]+' "$f" 2>/dev/null \
+                    | grep -oE '[0-9]+$'
+                ;;
+        esac
+    done
     # install.env 里的起始端口是兜底: 19 个协议从起始端口连续分配
     if [ -f /etc/sing-box/install.env ]; then
         local start="" n=""
         start=$(strip_quotes "$(grep -E '^WIZ_START_PORT=' /etc/sing-box/install.env 2>/dev/null | cut -d= -f2)")
         case "$start" in *[!0-9]*|"") start="" ;; esac
         if [ -n "$start" ]; then
-            # 只在两个配置来源都读不到时才用起始端口推断, 避免重复
-            if [ ! -f /etc/sing-box/config.json ] && [ ! -d /etc/sing-box/conf ]; then
+            # 只在所有配置来源 (死路径 + 进程发现) 都读不到时才用起始端口推断, 避免重复
+            if [ ! -f /etc/sing-box/config.json ] && [ ! -d /etc/sing-box/conf ] && [ -z "$discovered" ]; then
                 seq "$start" $((start + 18))
             fi
         fi
@@ -396,12 +462,33 @@ fanout_ports() {
 
 # sing-box 入站端口 -> 类型和 tag, 每行 "端口 类型 tag" (读配置文件)
 singbox_port_types() {
-    { [ -f /etc/sing-box/config.json ] || [ -d /etc/sing-box/conf ]; } || return 0
+    local files=() src d f
+    [ -f /etc/sing-box/config.json ] && files+=("/etc/sing-box/config.json")
+    if [ -d /etc/sing-box/conf ]; then
+        for f in /etc/sing-box/conf/*.json; do [ -f "$f" ] && files+=("$f"); done
+    fi
+    # 进程发现的配置 (-C 目录展开 *.json, -c 文件直接加; 和死路径重复的跳过)
+    for src in $(singbox_config_sources); do
+        case "$src" in
+            D:*)
+                d="${src#D:}"
+                [ -d "$d" ] || continue
+                [ "$d" = "/etc/sing-box/conf" ] && continue
+                for f in "$d"/*.json; do [ -f "$f" ] && files+=("$f"); done
+                ;;
+            F:*)
+                f="${src#F:}"
+                [ -f "$f" ] || continue
+                [ "$f" = "/etc/sing-box/config.json" ] && continue
+                files+=("$f")
+                ;;
+        esac
+    done
+    [ "${#files[@]}" -eq 0 ] && return 0
     command -v python3 >/dev/null 2>&1 || return 0
     python3 -c '
-import json, sys, glob
-files = ["/etc/sing-box/config.json"] + sorted(glob.glob("/etc/sing-box/conf/*.json"))
-for f in files:
+import json, sys
+for f in sys.argv[1:]:
     try:
         cfg = json.load(open(f))
     except Exception:
@@ -410,7 +497,7 @@ for f in files:
         p = ib.get("listen_port")
         if isinstance(p, int):
             print(p, ib.get("type", ""), ib.get("tag", ""))
-' 2>/dev/null
+' "${files[@]}" 2>/dev/null
 }
 
 # fanout xray 入站端口 -> 协议, 每行 "端口 协议" (读配置文件)
@@ -433,6 +520,9 @@ for ib in cfg.get("inbounds", []):
 # 节点软件正在监听的端口 (从实际 ss 结果读, 不依赖配置文件):
 # sing-box / xray / s-ui / nginx 占着的端口, 一律自动放行, 永不提示封闭
 # 哪怕配置文件漏了、端口改了, 只要程序在跑、端口在监听, 就不会被误封
+# (v1.10: 单机代理进程也认; UDP 监听一律认, 不管哪个进程 -- UDP 上都是
+#  正在用的服务 (代理/DNS/VPN/QUIC), 封了就断; TCP 只认已知节点软件,
+#  未知 TCP 端口走菜单 3 勾选, 比如 1Panel 的 40482 照样能封)
 # 返回: 每行一个端口 (TCP+UDP, 去重排序)
 node_live_ports() {
     ss -tulnpH 2>/dev/null | awk '
@@ -445,7 +535,7 @@ node_live_ports() {
             name=substr(line, RSTART+9, RLENGTH-10)
             sub(/".*/, "", name)
         }
-        if (name != "sing-box" && name != "xray" && name != "sui" && name != "s-ui" && name != "nginx") next
+        if ($1 != "udp" && name != "sing-box" && name != "xray" && name != "sui" && name != "s-ui" && name != "nginx" && name != "hysteria" && name != "hysteria2" && name != "tuic" && name != "anytls" && name != "trojan" && name != "trojan-go" && name != "v2ray" && name != "v2fly" && name != "naive" && name != "naiveproxy") next
         n=split(local_addr, a, ":")
         port=a[n]
         gsub(/[^0-9]/, "", port)
@@ -798,6 +888,13 @@ $sp"
         if port_in_list "$item" $ssh_ports; then continue; fi
         fw46 -A INPUT -p tcp --dport "$(port_range_iptables "$item")" -j ACCEPT
     done
+    # 白名单: UDP 全放 (v1.10: 白名单里的每个端口 TCP 和 UDP 都放行, 不能只靠
+    # sing-box 端口和一次 ss 快照来放 UDP; s-ui 的 443/58174 就是这么漏掉的,
+    # 封闭后 Hy2/TUIC 超时. SSH 端口也放 UDP, 和验证逐条对应, 规则本身无害)
+    for item in $wl; do
+        [ -z "$item" ] && continue
+        fw46 -A INPUT -p udp --dport "$(port_range_iptables "$item")" -j ACCEPT
+    done
     # UDP: sing-box 的端口和跳段照旧放行
     local sb
     sb=$(singbox_ports)
@@ -854,12 +951,12 @@ $sp"
             fi
         fi
         # 全量验证 (v1.7): 白名单每个端口都必须真的放行了, 按加规则的原样逐条验:
-        # TCP 每条白名单规则、UDP 每条 sing-box 规则、UDP 每个正在监听的白名单端口,
+        # TCP 每条白名单规则、UDP 每条 sing-box 规则、UDP 每条白名单规则
+        # (v1.10: 不再按 ss 快照验 UDP, 快照漏了就验不到、静默放过),
         # v4 和 v6 都验. 任何一个缺失就恢复快照、拒绝封闭并点名是哪个端口.
         if [ "$ok" = "1" ]; then
-            local vit vdport vup vsb vudp_list
+            local vit vdport vsb
             vsb=$(singbox_ports)
-            vudp_list=$(ss -ulnH 2>/dev/null | awk '{n=split($5,a,":"); p=a[n]; gsub(/[^0-9]/,"",p); if (p!="") print p}' | sort -n -u)
             # (a) 白名单每条 TCP 规则
             for vit in $wl; do
                 [ -z "$vit" ] && continue
@@ -888,17 +985,18 @@ $sp"
                     fi
                 done
             fi
-            # (c) 正在 UDP 监听的白名单端口, 逐个验单端口 UDP 规则
+            # (c) 白名单每个端口的 UDP 规则 (v1.10: 按白名单逐条验, 不依赖 ss 快照;
+            # 快照漏了就验不到、静默放过, 这正是 v1.9 断 Hy2/TUIC 的原因)
             if [ "$ok" = "1" ]; then
-                for vup in $vudp_list; do
-                    [ -z "$vup" ] && continue
-                    if ! port_in_list "$vup" $wl; then continue; fi
-                    if ! iptables -C INPUT -p udp --dport "$vup" -j ACCEPT 2>/dev/null; then
-                        msg_err "验证失败: 白名单端口 $vup (UDP) 在 IPv4 上没有放行, 正在恢复封闭前的快照."
+                for vit in $wl; do
+                    [ -z "$vit" ] && continue
+                    vdport=$(port_range_iptables "$vit")
+                    if ! iptables -C INPUT -p udp --dport "$vdport" -j ACCEPT 2>/dev/null; then
+                        msg_err "验证失败: 白名单端口 $vit (UDP) 在 IPv4 上没有放行, 正在恢复封闭前的快照."
                         ok=0; break
                     fi
-                    if [ "$HAVE_IP6" = "1" ] && ! ip6tables -C INPUT -p udp --dport "$vup" -j ACCEPT 2>/dev/null; then
-                        msg_err "验证失败: 白名单端口 $vup (UDP) 在 IPv6 上没有放行, 正在恢复封闭前的快照."
+                    if [ "$HAVE_IP6" = "1" ] && ! ip6tables -C INPUT -p udp --dport "$vdport" -j ACCEPT 2>/dev/null; then
+                        msg_err "验证失败: 白名单端口 $vit (UDP) 在 IPv6 上没有放行, 正在恢复封闭前的快照."
                         ok=0; break
                     fi
                 done
@@ -1208,7 +1306,7 @@ do_allow_ports() {
     need_root
     ensure_dirs
     echo -e "${C_YELLOW}=== 手动放行指定端口 ===${C_RESET}"
-    echo "放行的端口会记进放行清单, 以后封闭时不再封 (只放 TCP)."
+    echo "放行的端口会记进放行清单, 以后封闭时不再封 (TCP 和 UDP 都放)."
     local kept
     kept=$(cat "$USER_KEEP_FILE" 2>/dev/null | grep -E '^[0-9]+$' | tr '\n' ' ')
     if [ -n "$kept" ]; then
@@ -1250,6 +1348,7 @@ do_allow_ports() {
             local p
             for p in $new_ports; do
                 fw46 -A INPUT -p tcp --dport "$p" -j ACCEPT 2>/dev/null || true
+                fw46 -A INPUT -p udp --dport "$p" -j ACCEPT 2>/dev/null || true
             done
             if command -v netfilter-persistent >/dev/null 2>&1; then
                 netfilter-persistent save >/dev/null 2>&1 || true

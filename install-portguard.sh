@@ -1,11 +1,11 @@
 #!/bin/bash
-# portguard v1.9 一键安装脚本
+# portguard v1.10 一键安装脚本
 # 用法 (在 VPS 上, root):
 #   bash install-portguard.sh
 #   或: curl -fsSL https://raw.githubusercontent.com/caoj8898-tech/port-guard/main/install-portguard.sh | bash
 # 安装只装脚本, 不改任何防火墙规则. 装完先跑菜单 1 扫描, 确认白名单没问题再跑 3 封闭.
 set -e
-VERSION="v1.9"
+VERSION="v1.10.1"
 SRC_DIR="$(cd "$(dirname "$0")" && pwd)"
 BIN="/usr/local/bin/portguard"
 
@@ -55,5 +55,5 @@ echo "建议流程:"
 echo "  1. 先跑 portguard 选 1, 只扫描不封, 核对白名单"
 echo "  2. 装软件前选 2 开放所有端口 (60 分钟自动封回)"
 echo "  3. 装完选 3 封闭闲置端口, 未知端口会让你先勾选"
-echo "  4. 选 5 开启自动守护, 之后每天自动扫描+自动封, 不用人管"
-echo "  5. 不想要了选 6 一键卸载, 防火墙恢复到安装前"
+echo "  4. 选 6 开启自动守护, 之后每天自动扫描+自动封, 不用人管"
+echo "  5. 不想要了选 9 一键卸载, 防火墙恢复到安装前"
