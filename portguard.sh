@@ -1,6 +1,6 @@
 #!/bin/bash
 # portguard - VPS 端口自动扫描 / 封闭闲置端口 / 一键开放所有端口
-# 版本 v1.0
+# 版本 v1.1
 # 适用: Debian / Ubuntu (iptables / nft 后端均可用 iptables 命令)
 # 设计原则:
 #   1. SSH 端口永不封, 先备份防火墙再动规则, 封之前先列出未知监听端口让用户勾选
@@ -21,7 +21,7 @@
 #   portguard --autoguard   供每天定时任务调用: 重申白名单并记日志
 #   PORTGUARD_DRY_RUN=1 portguard close   演练模式, 只打印将执行的规则, 不真正改防火墙
 
-VERSION="v1.0"
+VERSION="v1.1"
 PROG="portguard"
 
 STATE_DIR="/etc/portguard"
@@ -748,7 +748,7 @@ do_uninstall() {
     echo "将做这 4 件事:"
     echo "  1. 恢复安装前的防火墙备份 ($BACKUP_ORIG)"
     echo "  2. 删掉自动封回定时任务和每天自动守护定时任务"
-    echo "  3. 删掉脚本 /usr/local/bin/portguard 和快捷命令 pg"
+    echo "  3. 删掉脚本 /usr/local/bin/portguard 和快捷命令 sm"
     echo "  4. 删掉配置 $STATE_DIR 和日志 $LOG_FILE"
     printf '确认卸载吗? 输入 yes 继续: '
     local confirm=""
@@ -763,7 +763,7 @@ do_uninstall() {
     restore_firewall
     rm -rf "$STATE_DIR"
     rm -f "$LOG_FILE"
-    rm -f /usr/local/bin/pg
+    rm -f /usr/local/bin/sm /usr/local/bin/pg
     msg_ok "已卸载, 防火墙已恢复到安装前状态."
     # 最后删自己
     rm -f "$INSTALL_BIN"
@@ -829,7 +829,7 @@ main_menu() {
 usage() {
     echo "portguard $VERSION"
     echo "用法: portguard [scan|open-all|close|status|--autoclose|--autoguard|--uninstall]"
-    echo "  不带参数打开菜单. 安装后快捷命令: pg"
+    echo "  不带参数打开菜单. 安装后快捷命令: sm"
 }
 
 # ---------- 入口 ----------

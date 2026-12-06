@@ -1,4 +1,4 @@
-# portguard v1.0 — VPS 端口守护
+# portguard v1.1 — VPS 端口守护
 
 自动扫描服务器上哪些端口在开放, 封住不用的 / 不被程序占用的端口, 也能一键开放所有端口 (装机模式, 60 分钟自动封回)。
 
@@ -14,12 +14,18 @@
 | 6 | 一键卸载 (恢复安装前防火墙, 删定时任务 / 脚本 / 配置 / 日志) |
 | 0 | 退出 |
 
-快捷命令: `portguard`, 或 `pg`。
+快捷命令: `portguard`, 或 `sm`。
 
 ## 安装
 
 ```bash
 bash install-portguard.sh
+```
+
+远程一键安装:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/caoj8898-tech/port-guard/main/install-portguard.sh | bash
 ```
 
 安装只装脚本, 不改任何防火墙规则。
