@@ -783,6 +783,7 @@ show_menu() {
         echo "开放期已到, 正在自动封回..."
         do_autoclose
     fi
+    echo -en "$C_YELLOW"
     echo "======================================"
     echo "  portguard $VERSION  端口守护"
     echo "  模式: $(state_get MODE)  自动守护: $(state_get AUTO_GUARD)"
@@ -799,6 +800,7 @@ show_menu() {
     echo "  6  一键卸载 (恢复安装前防火墙, 删定时任务/脚本/配置/日志)"
     echo "  0  退出"
     echo "======================================"
+    echo -e "$C_RESET"
     printf '请选择 [0-6]: '
 }
 
