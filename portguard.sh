@@ -1,6 +1,6 @@
 #!/bin/bash
 # portguard - VPS 端口自动扫描 / 封闭闲置端口 / 一键开放所有端口
-# 版本 v1.1
+# 版本 v1.3
 # 适用: Debian / Ubuntu (iptables / nft 后端均可用 iptables 命令)
 # 设计原则:
 #   1. SSH 端口永不封, 先备份防火墙再动规则, 封之前先列出未知监听端口让用户勾选
@@ -16,13 +16,15 @@
 #   portguard scan       只扫描, 不改规则
 #   portguard open-all   一键开放所有端口 (60 分钟后自动封回)
 #   portguard close      一键封闭闲置端口 (交互式勾选未知端口)
+#   portguard allow 8080,9000-9010   手动放行指定端口 (以后不再封)
 #   portguard status     查看防火墙状态
 #   portguard --autoclose   供定时任务调用: 开放期满自动封回
 #   portguard --autoguard   供每天定时任务调用: 重申白名单并记日志
 #   PORTGUARD_DRY_RUN=1 portguard close   演练模式, 只打印将执行的规则, 不真正改防火墙
 
-VERSION="v1.1"
+VERSION="v1.3"
 PROG="portguard"
+REPO_RAW="https://raw.githubusercontent.com/caoj8898-tech/port-guard/main"
 
 STATE_DIR="/etc/portguard"
 STATE_FILE="$STATE_DIR/state.conf"
@@ -297,7 +299,6 @@ $sb"
     [ -n "$fo" ] && out="$out
 $fo"
     # sub-merge 走 Unix socket + 8080, 不单独占端口, 不加
-    # Clash API 9090 只留本机, 不对外放, 不加
     # 用户之前勾选保留的端口
     if [ -f "$USER_KEEP_FILE" ]; then
         out="$out
@@ -322,7 +323,7 @@ do_scan() {
     local wl auto_keep
     wl=$(cat "$WHITELIST_FILE" 2>/dev/null)
     auto_keep=$(cat "$AUTO_KEEP_FILE" 2>/dev/null)
-    echo "=== 正在监听的端口 (ss -tulnp) ==="
+    echo -e "${C_YELLOW}=== 正在监听的端口 (ss -tulnp) ===${C_RESET}"
     printf '%-8s %-6s %-10s %s\n' "端口" "协议" "状态" "进程"
     local line port proto name status
     while read -r port proto name; do
@@ -400,13 +401,13 @@ do_close() {
     need_root
     ensure_dirs
     save_whitelist
-    echo "=== 第 1 步: 扫描 ==="
+    echo -e "${C_YELLOW}=== 第 1 步: 扫描 ===${C_RESET}"
     do_scan
     echo ""
     local unknown
     unknown=$(unknown_listening_ports)
     if [ -n "$unknown" ]; then
-        echo "=== 第 2 步: 未知监听端口, 请勾选要保留的 ==="
+        echo -e "${C_YELLOW}=== 第 2 步: 未知监听端口, 请勾选要保留的 ===${C_RESET}"
         echo "下面这些端口正在监听, 但不在白名单里. 可能是你新装的软件."
         echo "不勾选的, 封闭后外网就连不上了; 本机自己访问不受影响."
         local i=1
@@ -449,7 +450,7 @@ do_close() {
     autokept=$(cat "$AUTO_KEEP_FILE" 2>/dev/null | grep -E '^[0-9]+$' | tr '\n' ' ')
     if [ -n "$autokept" ]; then
         echo ""
-        echo "=== 第 2 步补充: 自动保留的端口复查 ==="
+        echo -e "${C_YELLOW}=== 第 2 步补充: 自动保留的端口复查 ===${C_RESET}"
         echo "下面这些是之前开放期内新出现、自动封回时保留下来的端口."
         local i=1
         local port pname
@@ -483,7 +484,7 @@ do_close() {
         esac
     fi
     echo ""
-    echo "=== 第 3 步: 确认后封闭 ==="
+    echo -e "${C_YELLOW}=== 第 3 步: 确认后封闭 ===${C_RESET}"
     echo "将放行的端口: $(cat "$WHITELIST_FILE" | tr '\n' ' ')"
     echo "其余所有入站端口将被封闭 (INPUT 默认 DROP)."
     echo "SSH 端口 $(sshd_port) 一定在白名单里, 不会把自己锁外面."
@@ -534,6 +535,92 @@ parse_selection() {
     return 0
 }
 
+# 解析 "8080, 9000-9010 443" 这类端口清单, 成功时把端口每行一个打印到 stdout
+# 展开范围, 校验 1-65535, 单次最多 200 个端口; 失败返回 1
+parse_port_list() {
+    local input="$1"
+    local -a out=()
+    local token lo hi n
+    # shellcheck disable=SC2206
+    local items=(${input//,/ })
+    for token in "${items[@]}"; do
+        case "$token" in
+            *-*)
+                lo="${token%-*}"; hi="${token#*-}"
+                if ! [[ "$lo" =~ ^[0-9]+$ && "$hi" =~ ^[0-9]+$ ]] || [ "$lo" -lt 1 ] || [ "$hi" -gt 65535 ] || [ "$lo" -gt "$hi" ] || [ $((hi - lo)) -ge 200 ]; then return 1; fi
+                for ((n=lo; n<=hi; n++)); do out+=("$n"); done
+                ;;
+            *)
+                if ! [[ "$token" =~ ^[0-9]+$ ]] || [ "$token" -lt 1 ] || [ "$token" -gt 65535 ]; then return 1; fi
+                out+=("$token")
+                ;;
+        esac
+    done
+    [ "${#out[@]}" -eq 0 ] && return 1
+    printf '%s\n' "${out[@]}" | sort -n -u
+    return 0
+}
+
+# 手动放行指定端口: 输入端口号, 记进放行清单, 以后封闭不再封 (只放 TCP)
+# $1 非空时直接用它当输入 (命令行用法: portguard allow 8080,9000-9010)
+do_allow_ports() {
+    need_root
+    ensure_dirs
+    echo -e "${C_YELLOW}=== 手动放行指定端口 ===${C_RESET}"
+    echo "放行的端口会记进放行清单, 以后封闭时不再封 (只放 TCP)."
+    local kept
+    kept=$(cat "$USER_KEEP_FILE" 2>/dev/null | grep -E '^[0-9]+$' | tr '\n' ' ')
+    if [ -n "$kept" ]; then
+        echo "当前已手动放行的端口: $kept"
+    else
+        echo "当前还没有手动放行的端口."
+    fi
+    local ans="${1:-}"
+    if [ -z "$ans" ]; then
+        echo "输入端口号, 多个用逗号或空格隔开, 支持 9000-9010 这样的范围"
+        echo "直接回车 = 取消"
+        printf '放行哪些端口? > '
+        read -r ans || ans=""
+        [ -z "$ans" ] && { echo "已取消."; return 0; }
+    fi
+    local ports new_ports
+    if ! ports=$(parse_port_list "$ans"); then
+        msg_err "输入不对, 只要 1-65535 的端口号, 范围一次最多 200 个."
+        return 1
+    fi
+    new_ports=$(comm -23 <(echo "$ports") <(sort -n -u "$USER_KEEP_FILE" 2>/dev/null))
+    if [ -z "$new_ports" ]; then
+        echo "这些端口已经在放行清单里了."
+        return 0
+    fi
+    if [ "$DRY_RUN" = "1" ]; then
+        echo "[DRY-RUN] 将放行: $(echo "$new_ports" | tr '\n' ' '), 记进 $USER_KEEP_FILE"
+        return 0
+    fi
+    echo "$new_ports" >> "$USER_KEEP_FILE"
+    sort -n -u -o "$USER_KEEP_FILE" "$USER_KEEP_FILE" 2>/dev/null || true
+    save_whitelist
+    # 当前已是封闭状态才需要立刻补规则; 开放中本来就全通
+    if [ "$(state_get MODE)" = "closed" ]; then
+        if [ "$(detect_fw)" = "none" ]; then
+            msg_warn "没找到 iptables, 规则没加上, 但已记进清单, 下次封闭时会放行."
+        else
+            local p
+            for p in $new_ports; do
+                fw iptables -A INPUT -p tcp --dport "$p" -j ACCEPT 2>/dev/null || true
+            done
+            if command -v netfilter-persistent >/dev/null 2>&1; then
+                netfilter-persistent save >/dev/null 2>&1 || true
+            elif command -v iptables-save >/dev/null 2>&1 && [ -d /etc/iptables ]; then
+                iptables-save > /etc/iptables/rules.v4 2>/dev/null || true
+            fi
+        fi
+    fi
+    log_msg "手动放行端口: $(echo "$new_ports" | tr '\n' ' ')"
+    msg_ok "已放行: $(echo "$new_ports" | tr '\n' ' ')"
+    echo "已记进放行清单, 以后封闭不再封这些端口."
+}
+
 # ---------- 一键开放所有端口 ----------
 start_open_all_timer() {
     # systemd 有就用 systemd timer, 没有就用后台 sleep 兜底
@@ -579,7 +666,7 @@ do_open_all() {
     backup_firewall
     local until
     until=$(( $(date +%s) + OPEN_ALL_SECONDS ))
-    echo "=== 一键开放所有端口 (装机模式) ==="
+    echo -e "${C_YELLOW}=== 一键开放所有端口 (装机模式) ===${C_RESET}"
     msg_warn "注意: 开放期间所有端口都对外可见, 扫描器 1 分钟内就会找上门."
     msg_warn "只建议在装软件这段时间用, 60 分钟后自动封回, 别过夜."
     echo "SSH 是密钥登录的机器相对安全, 但面板 25800/5887、订阅 8080 仍靠密码, 装完请马上封回."
@@ -667,7 +754,7 @@ do_autoguard() {
 # ---------- 状态 / 自动守护开关 / 卸载 ----------
 do_status() {
     ensure_dirs
-    echo "=== portguard $VERSION 状态 ==="
+    echo -e "${C_YELLOW}=== portguard $VERSION 状态 ===${C_RESET}"
     echo "模式: $(state_get MODE)"
     local until now left
     until=$(state_get OPEN_ALL_UNTIL)
@@ -744,7 +831,7 @@ EOF
 
 do_uninstall() {
     need_root
-    echo "=== 一键卸载 ==="
+    echo -e "${C_YELLOW}=== 一键卸载 ===${C_RESET}"
     echo "将做这 4 件事:"
     echo "  1. 恢复安装前的防火墙备份 ($BACKUP_ORIG)"
     echo "  2. 删掉自动封回定时任务和每天自动守护定时任务"
@@ -770,6 +857,55 @@ do_uninstall() {
     echo "portguard 已删除. 再见."
 }
 
+do_upgrade() {
+    need_root
+    ensure_dirs
+    echo -e "${C_YELLOW}=== 一键升级 ===${C_RESET}"
+    echo "当前版本: $VERSION"
+    local tmp new_ver
+    tmp="$(mktemp)"
+    echo "正在从仓库下载最新版..."
+    if ! curl -fsSL "$REPO_RAW/portguard.sh" -o "$tmp" || [ ! -s "$tmp" ]; then
+        msg_err "下载失败, 请检查网络或仓库地址, 没改任何东西."
+        rm -f "$tmp"
+        return 1
+    fi
+    if ! head -n 1 "$tmp" | grep -q "^#!/bin/bash"; then
+        msg_err "下载的文件不是 portguard 脚本, 已取消升级."
+        rm -f "$tmp"
+        return 1
+    fi
+    if ! bash -n "$tmp"; then
+        msg_err "新版语法检查没过, 已取消升级, 当前版本没动."
+        rm -f "$tmp"
+        return 1
+    fi
+    new_ver="$(grep -m1 '^VERSION=' "$tmp" | cut -d'"' -f2)"
+    if [ -n "$new_ver" ] && [ "$new_ver" = "$VERSION" ]; then
+        echo "已经是最新版 $VERSION, 不用升级."
+        rm -f "$tmp"
+        return 0
+    fi
+    if [ -n "$new_ver" ] && [ "$(printf '%s\n%s\n' "$VERSION" "$new_ver" | sort -V | head -n 1)" = "$new_ver" ]; then
+        msg_err "仓库还是旧版 $new_ver, 比当前 $VERSION 还低, 不升级. 先把新版传到仓库再升."
+        rm -f "$tmp"
+        return 1
+    fi
+    if [ "$DRY_RUN" = "1" ]; then
+        echo "[DRY-RUN] 将从 $VERSION 升到 ${new_ver:-未知版本}, 不真正替换."
+        rm -f "$tmp"
+        return 0
+    fi
+    cp "$INSTALL_BIN" "$STATE_DIR/portguard.bak" 2>/dev/null || true
+    cp "$tmp" "$INSTALL_BIN"
+    chmod +x "$INSTALL_BIN"
+    rm -f "$tmp"
+    log_msg "已从 $VERSION 升级到 ${new_ver:-未知版本}"
+    msg_ok "已升级到 ${new_ver:-最新版}. 旧版备份在 $STATE_DIR/portguard.bak."
+    echo "重新跑 portguard 就进新版菜单."
+    exit 0
+}
+
 # ---------- 菜单 ----------
 show_menu() {
     clear 2>/dev/null || true
@@ -791,17 +927,19 @@ show_menu() {
     echo "  1  扫描端口 (只看不封)"
     echo "  2  一键开放所有端口 (装软件前用, 60 分钟自动封回)"
     echo "  3  一键封闭闲置端口 (装完后用, 未知端口先让你勾选)"
-    echo "  4  查看防火墙状态"
+    echo "  4  手动放行指定端口 (输入端口号, 以后不再自动封)"
+    echo "  5  查看防火墙状态"
     if [ "$(state_get AUTO_GUARD)" = "on" ]; then
-        echo "  5  关闭自动守护 (每天自动扫描+自动封)"
+        echo "  6  关闭自动守护 (每天自动扫描+自动封)"
     else
-        echo "  5  开启自动守护 (每天自动扫描+自动封)"
+        echo "  6  开启自动守护 (每天自动扫描+自动封)"
     fi
-    echo "  6  一键卸载 (恢复安装前防火墙, 删定时任务/脚本/配置/日志)"
+    echo "  7  一键升级 (从仓库拉最新版)"
+    echo "  8  一键卸载 (恢复安装前防火墙, 删定时任务/脚本/配置/日志)"
     echo "  0  退出"
     echo "======================================"
     echo -e "$C_RESET"
-    printf '请选择 [0-6]: '
+    printf '请选择 [0-8]: '
 }
 
 main_menu() {
@@ -814,21 +952,23 @@ main_menu() {
             1) do_scan; echo ""; read -rp "按回车返回菜单..." _ ;;
             2) do_open_all; echo ""; read -rp "按回车返回菜单..." _ ;;
             3) do_close; echo ""; read -rp "按回车返回菜单..." _ ;;
-            4) do_status; echo ""; read -rp "按回车返回菜单..." _ ;;
-            5)
+            4) do_allow_ports; echo ""; read -rp "按回车返回菜单..." _ ;;
+            5) do_status; echo ""; read -rp "按回车返回菜单..." _ ;;
+            6)
                 if [ "$(state_get AUTO_GUARD)" = "on" ]; then set_autoguard off; else set_autoguard on; fi
                 echo ""; read -rp "按回车返回菜单..." _
                 ;;
-            6) do_uninstall; exit 0 ;;
+            7) do_upgrade; echo ""; read -rp "按回车返回菜单..." _ ;;
+            8) do_uninstall; exit 0 ;;
             0) exit 0 ;;
-            *) echo "输入不对, 请选 0-6"; sleep 1 ;;
+            *) echo "输入不对, 请选 0-8"; sleep 1 ;;
         esac
     done
 }
 
 usage() {
     echo "portguard $VERSION"
-    echo "用法: portguard [scan|open-all|close|status|--autoclose|--autoguard|--uninstall]"
+    echo "用法: portguard [scan|open-all|close|allow|status|upgrade|--autoclose|--autoguard|--uninstall]"
     echo "  不带参数打开菜单. 安装后快捷命令: sm"
 }
 
@@ -838,7 +978,9 @@ case "${1:-}" in
     scan) need_root; do_scan ;;
     open-all) do_open_all ;;
     close) do_close ;;
+    allow) shift; do_allow_ports "$*" ;;
     status) do_status ;;
+    upgrade) do_upgrade ;;
     --autoclose) do_autoclose ;;
     --autoguard) do_autoguard ;;
     --uninstall) do_uninstall ;;

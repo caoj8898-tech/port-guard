@@ -1,4 +1,4 @@
-# portguard v1.1 — VPS 端口守护
+# portguard v1.3 — VPS 端口守护
 
 自动扫描服务器上哪些端口在开放, 封住不用的 / 不被程序占用的端口, 也能一键开放所有端口 (装机模式, 60 分钟自动封回)。
 
@@ -9,9 +9,11 @@
 | 1 | 扫描端口 (只看不封) |
 | 2 | 一键开放所有端口 (装软件前用, 60 分钟自动封回) |
 | 3 | 一键封闭闲置端口 (装完后用, 未知端口先让你勾选保留; 之前自动保留的端口可在这里复查取消) |
-| 4 | 查看防火墙状态 |
-| 5 | 开启 / 关闭自动守护 (每天自动扫描 + 自动封) |
-| 6 | 一键卸载 (恢复安装前防火墙, 删定时任务 / 脚本 / 配置 / 日志) |
+| 4 | 手动放行指定端口 (输入端口号, 记进放行清单, 以后封闭不再封) |
+| 5 | 查看防火墙状态 |
+| 6 | 开启 / 关闭自动守护 (每天自动扫描 + 自动封) |
+| 7 | 一键升级 (从仓库拉最新版, 下载后验语法, 旧版有备份) |
+| 8 | 一键卸载 (恢复安装前防火墙, 删定时任务 / 脚本 / 配置 / 日志) |
 | 0 | 退出 |
 
 快捷命令: `portguard`, 或 `sm`。
@@ -43,10 +45,10 @@ curl -fsSL https://raw.githubusercontent.com/caoj8898-tech/port-guard/main/insta
 - sing-box: 从 `/etc/sing-box/config.json` 读真实 inbounds 端口, 加 Hysteria2 跳端口段
 - vps-panel 25800、Oracle 面板 5887、r-bot 9527 (只在装了对应服务时加)
 - s-ui 2095 / 2096 / 35957、fanout xray 端口段 (只在 s-ui 在跑时加)
-- 你在封闭时勾选保留的端口 (存在 `/etc/portguard/user-keep.conf`)
+- 你在封闭时勾选保留的端口, 和菜单 4 手动放行的端口 (都存在 `/etc/portguard/user-keep.conf`)
 - 开放期内自动保留的端口 (存在 `/etc/portguard/auto-keep.conf`, 见下)
 
-Clash API 9090 只留本机, 不对外放; sub-merge 走 Unix socket + 8080, 不单独占端口。
+sub-merge 走 Unix socket + 8080, 不单独占端口。
 
 ## 安全要点
 
@@ -63,7 +65,9 @@ Clash API 9090 只留本机, 不对外放; sub-merge 走 Unix socket + 8080, 不
 portguard scan        # 只扫描
 portguard open-all    # 开放所有端口
 portguard close       # 封闭闲置端口
+portguard allow 8080,9000-9010  # 手动放行指定端口 (以后不再封)
 portguard status      # 看状态
+portguard upgrade     # 一键升级到仓库最新版
 portguard --autoclose # 定时任务: 开放期满自动封回
 portguard --autoguard # 定时任务: 每天自动守护
 ```

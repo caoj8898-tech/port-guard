@@ -1,11 +1,11 @@
 #!/bin/bash
-# portguard v1.1 一键安装脚本
+# portguard v1.3 一键安装脚本
 # 用法 (在 VPS 上, root):
 #   bash install-portguard.sh
 #   或: curl -fsSL https://raw.githubusercontent.com/caoj8898-tech/port-guard/main/install-portguard.sh | bash
 # 安装只装脚本, 不改任何防火墙规则. 装完先跑菜单 1 扫描, 确认白名单没问题再跑 3 封闭.
 set -e
-VERSION="v1.1"
+VERSION="v1.3"
 SRC_DIR="$(cd "$(dirname "$0")" && pwd)"
 BIN="/usr/local/bin/portguard"
 
