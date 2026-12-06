@@ -1,6 +1,6 @@
 #!/bin/bash
 # portguard - VPS 端口自动扫描 / 封闭闲置端口 / 一键开放所有端口
-# 版本 v1.7
+# 版本 v1.9
 # 适用: Debian / Ubuntu (iptables / nft 后端均可用 iptables 命令)
 # 设计原则:
 #   1. SSH 端口永不封, 先备份防火墙再动规则, 封之前先列出未知监听端口让用户勾选
@@ -13,6 +13,11 @@
 #   5. 一键卸载: 恢复安装前防火墙备份, 删定时任务, 删脚本/配置/日志
 #   6. 封完全量验证: 白名单每个端口的 TCP/UDP 放行规则 (v4+v6) 都必须真的在,
 #      任何一个缺失就恢复快照、拒绝封闭并点名是哪个端口, 绝不静默断节点
+#   7. 端口来源先清洗再用: install.env 的值去单双引号再判空, 所有端口列表只接受
+#      合法端口/端口段; 封闭前显示白名单来源个数, sing-box 在跑但白名单里一个
+#      sing-box 端口都没有时大声警告
+#   8. sing-box 端口从 config.json 和 conf/ 目录一起读: 正在跑的 sing-box 用
+#      -C /etc/sing-box/conf 目录加载配置, config.json 只是残留文件, 只读它会漏端口
 #
 # 用法:
 #   portguard            菜单
@@ -26,7 +31,7 @@
 #   portguard --autoguard   供每天定时任务调用: 重申白名单并记日志
 #   PORTGUARD_DRY_RUN=1 portguard close   演练模式, 只打印将执行的规则, 不真正改防火墙
 
-VERSION="v1.7"
+VERSION="v1.9"
 PROG="portguard"
 REPO_RAW="https://raw.githubusercontent.com/caoj8898-tech/port-guard/main"
 
@@ -338,25 +343,36 @@ sshd_port() {
 }
 
 singbox_ports() {
-    # 从 /etc/sing-box/config.json 的 inbounds 读真实端口, 这是最准的来源
+    # 从 /etc/sing-box/config.json 和 /etc/sing-box/conf/*.json 读真实端口, 这是最准的来源
+    # (v1.9: 正在跑的 sing-box 用 -C /etc/sing-box/conf 目录加载配置, config.json 只是个
+    #  635 字节的残留文件, 只有 1 个 listen_port; 只读它会漏掉所有节点端口)
+    # (v1.8: 输出统一过一遍合法端口过滤, 引号残留/空行/垃圾值都进不了白名单和规则)
+    {
     if [ -f /etc/sing-box/config.json ]; then
-        grep -oE '"listen_port"[[:space:]]*:[[:space:]]*[0-9]+' /etc/sing-box/config.json 2>/dev/null \
+        grep -hoE '"listen_port"[[:space:]]*:[[:space:]]*[0-9]+' /etc/sing-box/config.json 2>/dev/null \
+            | grep -oE '[0-9]+$'
+    fi
+    if [ -d /etc/sing-box/conf ]; then
+        grep -hoE '"listen_port"[[:space:]]*:[[:space:]]*[0-9]+' /etc/sing-box/conf/*.json 2>/dev/null \
             | grep -oE '[0-9]+$'
     fi
     # install.env 里的起始端口是兜底: 19 个协议从起始端口连续分配
     if [ -f /etc/sing-box/install.env ]; then
-        # shellcheck disable=SC1091
         local start="" n=""
-        start=$(grep -E '^WIZ_START_PORT=' /etc/sing-box/install.env 2>/dev/null | cut -d= -f2 | tr -d '"' | tr -d ' ')
+        start=$(strip_quotes "$(grep -E '^WIZ_START_PORT=' /etc/sing-box/install.env 2>/dev/null | cut -d= -f2)")
+        case "$start" in *[!0-9]*|"") start="" ;; esac
         if [ -n "$start" ]; then
-            # 只在 config.json 读不到时才用起始端口推断, 避免重复
-            if [ ! -f /etc/sing-box/config.json ]; then
+            # 只在两个配置来源都读不到时才用起始端口推断, 避免重复
+            if [ ! -f /etc/sing-box/config.json ] && [ ! -d /etc/sing-box/conf ]; then
                 seq "$start" $((start + 18))
             fi
         fi
-        # Hysteria2 跳端口段, 形如 40000-40100
-        grep -E '^WIZ_HY2_HOP=' /etc/sing-box/install.env 2>/dev/null | cut -d= -f2 | tr -d '"' | tr -d ' '
+        # Hysteria2 跳端口段, 形如 40000-40100 (v1.8: 空值常写成 '' , 必须先去引号再判空)
+        local hop=""
+        hop=$(strip_quotes "$(grep -E '^WIZ_HY2_HOP=' /etc/sing-box/install.env 2>/dev/null | cut -d= -f2)")
+        [ -n "$hop" ] && printf '%s\n' "$hop"
     fi
+    } | grep -E '^[0-9]+(-[0-9]+)?$'
 }
 
 fanout_ports() {
@@ -380,18 +396,20 @@ fanout_ports() {
 
 # sing-box 入站端口 -> 类型和 tag, 每行 "端口 类型 tag" (读配置文件)
 singbox_port_types() {
-    [ -f /etc/sing-box/config.json ] || return 0
+    { [ -f /etc/sing-box/config.json ] || [ -d /etc/sing-box/conf ]; } || return 0
     command -v python3 >/dev/null 2>&1 || return 0
     python3 -c '
-import json, sys
-try:
-    cfg = json.load(open("/etc/sing-box/config.json"))
-except Exception:
-    sys.exit(0)
-for ib in cfg.get("inbounds", []):
-    p = ib.get("listen_port")
-    if isinstance(p, int):
-        print(p, ib.get("type", ""), ib.get("tag", ""))
+import json, sys, glob
+files = ["/etc/sing-box/config.json"] + sorted(glob.glob("/etc/sing-box/conf/*.json"))
+for f in files:
+    try:
+        cfg = json.load(open(f))
+    except Exception:
+        continue
+    for ib in cfg.get("inbounds", []):
+        p = ib.get("listen_port")
+        if isinstance(p, int):
+            print(p, ib.get("type", ""), ib.get("tag", ""))
 ' 2>/dev/null
 }
 
@@ -472,6 +490,34 @@ port_range_iptables() {
         *-*) echo "${1%-*}:${1#*-}" ;;
         *) echo "$1" ;;
     esac
+}
+
+# 去掉 install.env 里值的引号/反斜杠/空格 (v1.8: 空值常写成 '' 或 "", 只去双引号会漏掉单引号,
+# 残留的 '' 会被当成一个端口传给 iptables, 导致封闭失败)
+strip_quotes() {
+    local v="$1"
+    v=${v//[\"\'\\ ]/}
+    printf '%s' "$v"
+}
+
+# sing-box 正在监听的端口 (只取 sing-box 进程, 用于诊断配置是否读到)
+singbox_live_ports() {
+    ss -tulnpH 2>/dev/null | awk '
+    {
+        local_addr=$5
+        if (local_addr ~ /^127\./ || local_addr ~ /^\[::1\]/) next
+        line=$0
+        name=""
+        if (match(line, /users:\(\("([^"]+)"/)) {
+            name=substr(line, RSTART+9, RLENGTH-10)
+            sub(/".*/, "", name)
+        }
+        if (name != "sing-box") next
+        n=split(local_addr, a, ":")
+        port=a[n]
+        gsub(/[^0-9]/, "", port)
+        if (port != "") print port
+    }' | sort -n -u
 }
 
 # 端口是否在白名单里 (支持单个端口和 a-b 范围)
@@ -571,7 +617,7 @@ show_whitelist_annotated() {
     ssh_p=$(sshd_ports)
     sb_map=$(singbox_port_types)
     nl=$(node_live_ports)
-    hop=$(grep -E '^WIZ_HY2_HOP=' /etc/sing-box/install.env 2>/dev/null | cut -d= -f2 | tr -d '"' | tr -d ' ')
+    hop=$(strip_quotes "$(grep -E '^WIZ_HY2_HOP=' /etc/sing-box/install.env 2>/dev/null | cut -d= -f2)")
     fo=$(fanout_ports)
     live=$(list_listening | awk '{print $1}' | sort -n -u)
     local item note mark
@@ -642,7 +688,8 @@ do_scan() {
 $(list_listening_verbose)
 EOF
     echo ""
-    echo "白名单端口: $(echo "$wl" | tr '\n' ' ')"
+    echo "白名单端口 (每个端口都带备注):"
+    show_whitelist_annotated "$wl"
     echo "说明: 白名单 = SSH + 80/443/8080 + sing-box 端口 + 已装面板/服务端口 + 你之前勾选保留的端口"
     echo "未知端口不代表一定有问题, 可能是你新装的软件, 封闭前会让你逐个勾选"
 }
@@ -741,11 +788,13 @@ $sp"
     # SSH 端口先放行 (高于白名单, 独立保障)
     local sp
     for sp in $ssh_ports; do
+        [ -z "$sp" ] && continue
         fw46 -A INPUT -p tcp --dport "$sp" -j ACCEPT
     done
     # 白名单: TCP 全放 (范围端口转成 iptables 认的冒号写法; SSH 端口上面已放, 这里跳过, 避免重复规则)
     local item
     for item in $wl; do
+        [ -z "$item" ] && continue
         if port_in_list "$item" $ssh_ports; then continue; fi
         fw46 -A INPUT -p tcp --dport "$(port_range_iptables "$item")" -j ACCEPT
     done
@@ -753,12 +802,14 @@ $sp"
     local sb
     sb=$(singbox_ports)
     for item in $sb; do
+        [ -z "$item" ] && continue
         fw46 -A INPUT -p udp --dport "$(port_range_iptables "$item")" -j ACCEPT
     done
     # UDP: 白名单里正在 UDP 监听的端口也放行 (自动保留/手动放行的 UDP 服务才不会被误封)
     local udp_listening p
     udp_listening=$(ss -ulnH 2>/dev/null | awk '{n=split($5,a,":"); p=a[n]; gsub(/[^0-9]/,"",p); if (p!="") print p}' | sort -n -u)
     for p in $udp_listening; do
+        [ -z "$p" ] && continue
         if port_in_list "$p" $wl; then
             fw46 -A INPUT -p udp --dport "$p" -j ACCEPT
         fi
@@ -769,6 +820,7 @@ $sp"
         # 封完验证: 每个 SSH 端口都必须放行、INPUT 必须是 DROP (v4 和 v6 都验), 否则恢复快照
         local ok=1
         for sp in $ssh_ports; do
+            [ -z "$sp" ] && continue
             if ! iptables -C INPUT -p tcp --dport "$sp" -j ACCEPT 2>/dev/null; then
                 msg_err "验证失败: SSH 端口 $sp 没有放行, 正在恢复封闭前的快照."
                 ok=0
@@ -785,6 +837,7 @@ $sp"
         fi
         if [ "$ok" = "1" ] && [ "$HAVE_IP6" = "1" ]; then
             for sp in $ssh_ports; do
+                [ -z "$sp" ] && continue
                 if ! ip6tables -C INPUT -p tcp --dport "$sp" -j ACCEPT 2>/dev/null; then
                     msg_err "验证失败: IPv6 上 SSH 端口 $sp 没有放行, 正在恢复封闭前的快照."
                     ok=0
@@ -809,6 +862,7 @@ $sp"
             vudp_list=$(ss -ulnH 2>/dev/null | awk '{n=split($5,a,":"); p=a[n]; gsub(/[^0-9]/,"",p); if (p!="") print p}' | sort -n -u)
             # (a) 白名单每条 TCP 规则
             for vit in $wl; do
+                [ -z "$vit" ] && continue
                 vdport=$(port_range_iptables "$vit")
                 if ! iptables -C INPUT -p tcp --dport "$vdport" -j ACCEPT 2>/dev/null; then
                     msg_err "验证失败: 白名单端口 $vit (TCP) 在 IPv4 上没有放行, 正在恢复封闭前的快照."
@@ -822,6 +876,7 @@ $sp"
             # (b) sing-box 每条 UDP 规则 (含跳段)
             if [ "$ok" = "1" ]; then
                 for vit in $vsb; do
+                    [ -z "$vit" ] && continue
                     vdport=$(port_range_iptables "$vit")
                     if ! iptables -C INPUT -p udp --dport "$vdport" -j ACCEPT 2>/dev/null; then
                         msg_err "验证失败: sing-box 端口 $vit (UDP) 在 IPv4 上没有放行, 正在恢复封闭前的快照."
@@ -836,6 +891,7 @@ $sp"
             # (c) 正在 UDP 监听的白名单端口, 逐个验单端口 UDP 规则
             if [ "$ok" = "1" ]; then
                 for vup in $vudp_list; do
+                    [ -z "$vup" ] && continue
                     if ! port_in_list "$vup" $wl; then continue; fi
                     if ! iptables -C INPUT -p udp --dport "$vup" -j ACCEPT 2>/dev/null; then
                         msg_err "验证失败: 白名单端口 $vup (UDP) 在 IPv4 上没有放行, 正在恢复封闭前的快照."
@@ -1061,6 +1117,16 @@ $port  ${pname:--}  ${pdetail:--}  pid ${pids:--}"
     echo -e "${C_YELLOW}=== 第 4 步: 确认后封闭 ===${C_RESET}"
     echo "将放行的端口 (每个端口都带备注, 正在用的节点端口一定在里面):"
     show_whitelist_annotated "$(cat "$WHITELIST_FILE")"
+    local sb_cfg_n sb_live_n
+    sb_cfg_n=$(singbox_ports | grep -c . 2>/dev/null)
+    sb_live_n=$(singbox_live_ports | grep -c . 2>/dev/null)
+    echo "白名单来源: sing-box 配置端口 ${sb_cfg_n:-0} 个, 节点软件实测端口 ${sb_live_n:-0} 个."
+    if pgrep -x sing-box >/dev/null 2>&1 || ss -tulnpH 2>/dev/null | grep -q 'sing-box'; then
+        if [ "${sb_cfg_n:-0}" = "0" ] && [ "${sb_live_n:-0}" = "0" ]; then
+            msg_err "警告: sing-box 正在运行, 但白名单里一个 sing-box 端口都没有! 可能是配置文件读不到, 封闭会断节点, 请先检查再继续."
+            log_msg "警告: sing-box 在跑但白名单无 sing-box 端口, 用户仍确认封闭"
+        fi
+    fi
     echo "其余所有入站端口将被封闭 (INPUT 默认 DROP)."
     echo "SSH 端口 $(sshd_ports | tr '\n' ' ')一定在白名单里, 不会把自己锁外面."
     printf '确认封闭吗? 输入 yes 继续: '
