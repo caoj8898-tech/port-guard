@@ -1,4 +1,4 @@
-# portguard v1.10.1 — VPS 端口守护
+# portguard v1.11 — VPS 端口守护
 
 自动扫描服务器上哪些端口在开放, 封住不用的 / 不被程序占用的端口, 也能一键开放所有端口 (装机模式, 60 分钟自动封回)。
 
@@ -46,6 +46,7 @@ curl -fsSL https://raw.githubusercontent.com/caoj8898-tech/port-guard/main/insta
 - IPv6 也一起封: 规则同时下到 ip6tables (没有 ip6tables 的机器跳过); 备份、快照、恢复都是 v4+v6 双份
 - 常用: 80、443、8080
 - sing-box: 从 `/etc/sing-box/config.json` 和 `/etc/sing-box/conf/*.json` 读真实 inbounds 端口 (正在跑的 sing-box 用 `-C /etc/sing-box/conf` 目录加载配置, config.json 只是残留文件, 只读它会漏端口), 再加正在跑的进程实际加载的配置 (从启动参数 `-C` 目录 / `-c` 文件读, 布局不同的机器比如 Oracle 也能读到); 加 Hysteria2 跳端口段; install.env 的值先去单双引号再用 (空值常写成 `''`, 不去单引号会残留一个 `''` 端口导致封闭失败), 所有端口来源只输出合法端口/端口段
+- s-ui: 从 `/usr/local/s-ui/db/s-ui.db` 读入站端口和 Hy2 跳段 (直连节点可能在 s-ui 里, 不只在 sing-box 里; CC 的 Hy2 跳段 20000-30000 就只在 s-ui 里)。库是 SQLite 文件, 但直接按文本读 (`grep -a`, 不用 sqlite3 也不用 python3, 不装任何东西): 从节点 URI 里提端口 (`:PORT`) 和 Hy2 跳段 (`mport=起-止`), 再加单独的 `"起-止"` 和 `"port": N`; 全部先清洗再判合法端口/端口段 (单端口 1-65535, 范围起止都在 1-65535 且起 < 止); 库文件没有/读不到时静默返回空, 不挡住封闭。443 既是网站 HTTPS 又是 s-ui Hy2 不跳端口时, 备注两个都写 (`443 (网站 HTTPS / s-ui Hysteria2)`)
 - 节点软件正在监听的端口 (实测): sing-box / xray / s-ui / nginx / 单机代理进程 (hysteria、tuic、anytls、trojan、v2ray、naive 等) 实际占着的端口, 直接从 `ss` 结果读, 配置文件漏了、端口改了也不怕; 所有非回环 UDP 监听都认 (UDP 上都是正在用的服务, 代理/DNS/VPN/QUIC), 不管哪个进程; 这些端口永不进封闭选项, 释放步骤里也不能杀
 - 白名单每个端口都带备注 (菜单 1 扫描、菜单 3 确认页和菜单 5 状态里显示, 如 `35957 (s-ui)`、`25800 (Vps Panel)`、sing-box 端口显示协议名), 没在监听的标 `当前未监听`; 菜单 3 确认页还显示白名单来源个数 (sing-box 配置端口、节点软件实测端口各多少个), sing-box 在跑但白名单里一个 sing-box 端口都没有时会大声警告
 - vps-panel 25800、Oracle 面板 5887、r-bot 9527 (只在装了对应服务时加)

@@ -1,6 +1,6 @@
 #!/bin/bash
 # portguard - VPS 端口自动扫描 / 封闭闲置端口 / 一键开放所有端口
-# 版本 v1.10.1
+# 版本 v1.11
 # 适用: Debian / Ubuntu (iptables / nft 后端均可用 iptables 命令)
 # 设计原则:
 #   1. SSH 端口永不封, 先备份防火墙再动规则, 封之前先列出未知监听端口让用户勾选
@@ -27,6 +27,13 @@
 #      别的服务器 (比如 Oracle) 布局不同也能读到
 #   10. v1.10.1: 手动放行 (菜单 4) 立刻下 TCP 和 UDP 两条规则, 不用等下次封闭
 #      才补 UDP; 安装提示和 README 里的菜单号按实际菜单改 (自动守护 6, 卸载 9)
+#   11. s-ui 入站也读: 直连节点 (Hy2/TUIC/AnyTLS/Reality/VLESS/Trojan) 可能在
+#      sing-box 里, 也可能在 s-ui 里 (CF 类节点只走 sing-box + 8080, 不变);
+#      s-ui 的入站定义存在 /usr/local/s-ui/db/s-ui.db (SQLite 文件, 但直接按
+#      文本读, 不用 sqlite3 也不用 python3, grep -a 就够); 从节点 URI 里提
+#      端口 (:PORT) 和 Hy2 跳段 (mport=起-止), 再加单独的 "起-止" 和 "port": N,
+#      全部先清洗再判合法端口/端口段; 443 既是网站 HTTPS 又是 s-ui Hy2 不跳
+#      端口时备注两个都写; 库文件没有/读不到时静默返回空, 绝不挡住封闭
 #
 # 用法:
 #   portguard            菜单
@@ -40,7 +47,7 @@
 #   portguard --autoguard   供每天定时任务调用: 重申白名单并记日志
 #   PORTGUARD_DRY_RUN=1 portguard close   演练模式, 只打印将执行的规则, 不真正改防火墙
 
-VERSION="v1.10.1"
+VERSION="v1.11"
 PROG="portguard"
 REPO_RAW="https://raw.githubusercontent.com/caoj8898-tech/port-guard/main"
 
@@ -460,6 +467,59 @@ fanout_ports() {
     fi
 }
 
+# s-ui 入站端口 (读 /usr/local/s-ui/db/s-ui.db)
+# 直连节点 (Hy2/TUIC/AnyTLS/Reality/VLESS/Trojan) 可能在 sing-box 里, 也可能在
+# s-ui 里; s-ui 的入站定义只存在这个库里, 不读它就漏端口 (CC 的 Hy2 跳段
+# 20000-30000 就是这么漏掉的, sing-box 里根本没有 Hy2).
+# 库是 SQLite 文件, 但直接按文本读 (grep -a): 不用 sqlite3 (CC 上没装),
+# 不用 python3, 不装任何东西. 库没有/读不到时静默返回空, 绝不报错、绝不挡住封闭.
+# 来源 (CC 实测文本为准):
+#   (a) Hy2 跳段: 节点 URI 里的 mport=起-止 (如 mport=20000-30000)
+#   (b) 单独的 "起-止" 字符串 (s-ui 设置里跳段常这么存, 如 "20000-30000")
+#   (c) 节点 URI 里的端口: scheme://...@host:PORT (如 ...:19660?...#hysteria2-CC-tiaoyue)
+#   (d) 设置 JSON 里的 "port": N
+# 输出每行一个端口或一个范围, 已去重排序, 只接受合法端口/端口段
+# (单端口 1-65535; 范围起止都在 1-65535 且起 < 止; 其余一律丢掉)
+sui_ports() {
+    local db="/usr/local/s-ui/db/s-ui.db"
+    [ -f "$db" ] || return 0
+    [ -r "$db" ] || return 0
+    {
+        grep -a -oE 'mport=[0-9]+-[0-9]+' "$db" 2>/dev/null | sed 's/^mport=//'
+        grep -a -oE '"[0-9]+-[0-9]+"' "$db" 2>/dev/null | tr -d '"'
+        grep -a -oE '(hysteria2|hysteria|tuic|vless|vmess|trojan|shadowsocks|anytls|naive)://[^"]*' "$db" 2>/dev/null \
+            | grep -oE '@[^"/?#]*:[0-9]+' | sed 's/.*://'
+        grep -a -oE '"port"[[:space:]]*:[[:space:]]*[0-9]+' "$db" 2>/dev/null | grep -oE '[0-9]+$'
+    } 2>/dev/null | awk -F- '
+        /^[0-9]+$/ { if ($1 >= 1 && $1 <= 65535) print $0; next }
+        /^[0-9]+-[0-9]+$/ { if ($1 >= 1 && $1 <= 65535 && $2 >= 1 && $2 <= 65535 && $1 < $2) print $0 }
+    ' | sort -u
+}
+
+# s-ui 入站端口 -> 协议, 每行 "端口 协议" 或 "端口段 协议 hop" (读 s-ui.db 里的节点 URI)
+# 协议名取自 URI 的 scheme (hysteria2/tuic/vless/...); 只从 URI 读, "port": N
+# 读到的端口没有协议名, 备注时按 "s-ui 节点" 兜底. 库没有/读不到时返回空.
+sui_port_types() {
+    local db="/usr/local/s-ui/db/s-ui.db"
+    [ -f "$db" ] || return 0
+    [ -r "$db" ] || return 0
+    grep -a -oE '(hysteria2|hysteria|tuic|vless|vmess|trojan|shadowsocks|anytls|naive)://[^"]*' "$db" 2>/dev/null | sort -u | awk '
+    {
+        uri=$0
+        scheme=uri; sub(/:\/\/.*/, "", scheme)
+        if (match(uri, /@[^"/?#]*:[0-9]+/)) {
+            s=substr(uri, RSTART, RLENGTH)
+            sub(/^.*:/, "", s)
+            print s, scheme
+        }
+        if (match(uri, /mport=[0-9]+-[0-9]+/)) {
+            s=substr(uri, RSTART, RLENGTH)
+            sub(/^mport=/, "", s)
+            print s, scheme, "hop"
+        }
+    }'
+}
+
 # sing-box 入站端口 -> 类型和 tag, 每行 "端口 类型 tag" (读配置文件)
 singbox_port_types() {
     local files=() src d f
@@ -647,6 +707,11 @@ $ssh_p"
     sb=$(singbox_ports)
     [ -n "$sb" ] && out="$out
 $sb"
+    # s-ui 入站端口 + Hy2 跳端口段 (读 s-ui.db; 直连节点可能在 s-ui 里, 不只在 sing-box 里)
+    local sui
+    sui=$(sui_ports)
+    [ -n "$sui" ] && out="$out
+$sui"
     # vps-panel 25800 (只在装了面板时加, 下同)
     if [ -f /opt/vps-panel/panel.py ] || ss -tlnH 2>/dev/null | grep -q ':25800 '; then
         out="$out
@@ -703,9 +768,11 @@ save_whitelist() {
 show_whitelist_annotated() {
     local wl="$1"
     [ -n "$wl" ] || wl=$(cat "$WHITELIST_FILE" 2>/dev/null)
-    local ssh_p sb_map nl hop fo live
+    local ssh_p sb_map sui_map sui_list nl hop fo live
     ssh_p=$(sshd_ports)
     sb_map=$(singbox_port_types)
+    sui_map=$(sui_port_types)
+    sui_list=$(sui_ports)
     nl=$(node_live_ports)
     hop=$(strip_quotes "$(grep -E '^WIZ_HY2_HOP=' /etc/sing-box/install.env 2>/dev/null | cut -d= -f2)")
     fo=$(fanout_ports)
@@ -723,10 +790,27 @@ show_whitelist_annotated() {
             9527) note="r-bot" ;;
             2095|2096|35957) note="s-ui" ;;
         esac; fi
+        # 基础端口同时也是 s-ui 入站时, 两个来源都标出来
+        # (比如 443 既是网站 HTTPS 又是 s-ui Hy2 不跳端口)
+        if [ -n "$note" ] && [ "$note" != "SSH 登录" ]; then
+            local sui_proto=""
+            sui_proto=$(echo "$sui_map" | awk -v p="$item" '$1==p && $3!="hop" {print $2; exit}')
+            if [ -n "$sui_proto" ]; then
+                sui_proto=$(printf '%s' "$sui_proto" | awk '{print toupper(substr($0,1,1)) substr($0,2)}')
+                note="$note / s-ui $sui_proto"
+            fi
+        fi
         if [ -z "$note" ]; then
             note=$(echo "$sb_map" | awk -v p="$item" '$1==p {print "sing-box " $2; exit}')
         fi
         if [ -z "$note" ] && [ -n "$hop" ] && [ "$item" = "$hop" ]; then note="Hysteria2 端口跳跃"; fi
+        # s-ui 入站 (读 s-ui.db): 跳段先标, 再标普通端口, 协议名首字母大写
+        if [ -z "$note" ]; then
+            note=$(echo "$sui_map" | awk -v p="$item" '$1==p && $3=="hop" {n=$2; n=toupper(substr(n,1,1)) substr(n,2); print "s-ui " n " 端口跳跃"; exit}')
+        fi
+        if [ -z "$note" ]; then
+            note=$(echo "$sui_map" | awk -v p="$item" '$1==p && $3!="hop" {n=$2; n=toupper(substr(n,1,1)) substr(n,2); print "s-ui " n; exit}')
+        fi
         if [ -z "$note" ] && [ -n "$fo" ]; then
             local f flo fhi
             for f in $fo; do
@@ -741,6 +825,14 @@ show_whitelist_annotated() {
                     note="s-ui 节点"; break
                 fi
             done
+        fi
+        # s-ui 里有但没标出协议的端口 (比如只从 "port": N 读到的), 也算 s-ui 的
+        if [ -z "$note" ]; then
+            local s
+            for s in $sui_list; do
+                if [ "$item" = "$s" ]; then note="s-ui 节点"; break; fi
+            done
+            if [ -z "$note" ] && port_in_list "$item" $sui_list; then note="s-ui 节点"; fi
         fi
         if [ -z "$note" ] && port_in_list "$item" $nl; then note="节点软件正在监听"; fi
         if [ -z "$note" ] && [ -f "$USER_KEEP_FILE" ] && grep -qx "$item" "$USER_KEEP_FILE" 2>/dev/null; then note="手动保留"; fi
