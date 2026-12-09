@@ -1,6 +1,6 @@
 #!/bin/bash
 # portguard - VPS 端口自动扫描 / 封闭闲置端口 / 一键开放所有端口
-# 版本 v1.11
+# 版本 v1.12
 # 适用: Debian / Ubuntu (iptables / nft 后端均可用 iptables 命令)
 # 设计原则:
 #   1. SSH 端口永不封, 先备份防火墙再动规则, 封之前先列出未知监听端口让用户勾选
@@ -34,6 +34,11 @@
 #      端口 (:PORT) 和 Hy2 跳段 (mport=起-止), 再加单独的 "起-止" 和 "port": N,
 #      全部先清洗再判合法端口/端口段; 443 既是网站 HTTPS 又是 s-ui Hy2 不跳
 #      端口时备注两个都写; 库文件没有/读不到时静默返回空, 绝不挡住封闭
+#   12. ss 的列会变: 同时给 -t 和 -u 时第一列是 Netid (tcp/udp), 本地地址是
+#      $5; 只给 -t 或只给 -u 时没有 Netid 列, 本地地址是 $4, $5 是对端地址
+#      (监听时是 *). TCP-only (ss -tlnpH) 和 UDP-only (ss -ulnH) 的地方
+#      必须用 $4, 用 $5 会解析出 * 而不是端口号; v1.11 就是这么在定时
+#      任务里 (没有 SSH 会话可兜底) 找不到 SSH 端口, 每天重申白名单失败
 #
 # 用法:
 #   portguard            菜单
@@ -47,7 +52,7 @@
 #   portguard --autoguard   供每天定时任务调用: 重申白名单并记日志
 #   PORTGUARD_DRY_RUN=1 portguard close   演练模式, 只打印将执行的规则, 不真正改防火墙
 
-VERSION="v1.11"
+VERSION="v1.12"
 PROG="portguard"
 REPO_RAW="https://raw.githubusercontent.com/caoj8898-tech/port-guard/main"
 
@@ -310,7 +315,7 @@ sshd_ports() {
     local found=""
     local p
     # 1) 正在跑的 sshd
-    for p in $(ss -tlnpH 2>/dev/null | grep -i sshd | awk '{n=split($5,a,":"); print a[n]}' | grep -E '^[0-9]+$' | sort -n -u); do
+    for p in $(ss -tlnpH 2>/dev/null | grep -i sshd | awk '{n=split($4,a,":"); print a[n]}' | grep -E '^[0-9]+$' | sort -n -u); do
         found="$found
 $p"
     done
@@ -996,7 +1001,7 @@ $sp"
     done
     # UDP: 白名单里正在 UDP 监听的端口也放行 (自动保留/手动放行的 UDP 服务才不会被误封)
     local udp_listening p
-    udp_listening=$(ss -ulnH 2>/dev/null | awk '{n=split($5,a,":"); p=a[n]; gsub(/[^0-9]/,"",p); if (p!="") print p}' | sort -n -u)
+    udp_listening=$(ss -ulnH 2>/dev/null | awk '{n=split($4,a,":"); p=a[n]; gsub(/[^0-9]/,"",p); if (p!="") print p}' | sort -n -u)
     for p in $udp_listening; do
         [ -z "$p" ] && continue
         if port_in_list "$p" $wl; then
