@@ -1,6 +1,6 @@
 #!/bin/bash
 # portguard - VPS 端口自动扫描 / 封闭闲置端口 / 一键开放所有端口
-# 版本 v1.12
+# 版本 v1.13
 # 适用: Debian / Ubuntu (iptables / nft 后端均可用 iptables 命令)
 # 设计原则:
 #   1. SSH 端口永不封, 先备份防火墙再动规则, 封之前先列出未知监听端口让用户勾选
@@ -39,6 +39,11 @@
 #      (监听时是 *). TCP-only (ss -tlnpH) 和 UDP-only (ss -ulnH) 的地方
 #      必须用 $4, 用 $5 会解析出 * 而不是端口号; v1.11 就是这么在定时
 #      任务里 (没有 SSH 会话可兜底) 找不到 SSH 端口, 每天重申白名单失败
+#   13. fanout 进程名就是 fanout (不是 xray): 节点进程名出现的地方都要
+#      列上它 — 正在监听的节点端口识别 (node_live_ports) 和释放保护,
+#      否则 xray.json 端口段之外的 fanout 节点端口 (比如 CF VLESS-WS
+#      的 8899) 会被当成未知端口; 8899 不在 /var/lib/fanout/xray.json
+#      里, 端口段 (22888-59161) 盖不到它, 只能靠进程名认出来
 #
 # 用法:
 #   portguard            菜单
@@ -52,7 +57,7 @@
 #   portguard --autoguard   供每天定时任务调用: 重申白名单并记日志
 #   PORTGUARD_DRY_RUN=1 portguard close   演练模式, 只打印将执行的规则, 不真正改防火墙
 
-VERSION="v1.12"
+VERSION="v1.13"
 PROG="portguard"
 REPO_RAW="https://raw.githubusercontent.com/caoj8898-tech/port-guard/main"
 
@@ -583,7 +588,7 @@ for ib in cfg.get("inbounds", []):
 }
 
 # 节点软件正在监听的端口 (从实际 ss 结果读, 不依赖配置文件):
-# sing-box / xray / s-ui / nginx 占着的端口, 一律自动放行, 永不提示封闭
+# sing-box / xray / fanout / s-ui / nginx 占着的端口, 一律自动放行, 永不提示封闭
 # 哪怕配置文件漏了、端口改了, 只要程序在跑、端口在监听, 就不会被误封
 # (v1.10: 单机代理进程也认; UDP 监听一律认, 不管哪个进程 -- UDP 上都是
 #  正在用的服务 (代理/DNS/VPN/QUIC), 封了就断; TCP 只认已知节点软件,
@@ -600,7 +605,7 @@ node_live_ports() {
             name=substr(line, RSTART+9, RLENGTH-10)
             sub(/".*/, "", name)
         }
-        if ($1 != "udp" && name != "sing-box" && name != "xray" && name != "sui" && name != "s-ui" && name != "nginx" && name != "hysteria" && name != "hysteria2" && name != "tuic" && name != "anytls" && name != "trojan" && name != "trojan-go" && name != "v2ray" && name != "v2fly" && name != "naive" && name != "naiveproxy") next
+        if ($1 != "udp" && name != "sing-box" && name != "xray" && name != "fanout" && name != "sui" && name != "s-ui" && name != "nginx" && name != "hysteria" && name != "hysteria2" && name != "tuic" && name != "anytls" && name != "trojan" && name != "trojan-go" && name != "v2ray" && name != "v2fly" && name != "naive" && name != "naiveproxy") next
         n=split(local_addr, a, ":")
         port=a[n]
         gsub(/[^0-9]/, "", port)
@@ -1246,7 +1251,7 @@ do_close() {
             elif [ "$pname" = "sshd" ]; then
                 prot_lines="$prot_lines
   $port  ${pname:--}  ${pdetail:--}  pid ${pids:--} (sshd 进程, 不能释放)"
-            elif [ "$pname" = "sing-box" ] || [ "$pname" = "xray" ] || [ "$pname" = "s-ui" ] || [ "$pname" = "nginx" ]; then
+            elif [ "$pname" = "sing-box" ] || [ "$pname" = "xray" ] || [ "$pname" = "fanout" ] || [ "$pname" = "s-ui" ] || [ "$pname" = "nginx" ]; then
                 prot_lines="$prot_lines
   $port  ${pname:--}  ${pdetail:--}  pid ${pids:--} (节点软件, 不能释放)"
             elif [ -n "$blocked" ]; then
